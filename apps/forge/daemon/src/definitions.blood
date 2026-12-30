@@ -17,10 +17,55 @@ pub struct DefinitionLookup {
     pub syntax: bool = false
     /// Every provider together, `[definitions] timeout_ms`.
     pub timeout_ms: u64 = 3000
+    /// Set when `[lsp] enabled` is.
+    pub lsp: Option<LspLookup> = .None
+}
+
+/// What a lookup needs to ask a language server, read on the reactor.
+pub struct LspLookup {
+    pub registry: files.Registry
+    /// The login environment, without the `FORGE_*` a session would get: a language server is
+    /// not a session and must not report into one.
+    pub env: Vec<str>
+    pub path_entries: Vec<str>
+    pub max_servers: u64
+    pub idle_ns: u64
+    pub definition_timeout_ns: u64
+    pub initialize_timeout_ns: u64
+}
+
+priv fn Core.lsp_lookup(core: Core) -> Option<LspLookup> {
+    if !core.config.bool_at("lsp.enabled") { return .None }
+    let .Some(env) = core.env else { return .None }
+    // `Overrides.parse` reads only these two tables, so the rest of `[lsp]` stays out of it.
+    let entries: Vec<toml.Entry> = []
+    for key in ["languages", "servers"] {
+        if config_at(core.config.tree, "lsp.$key") is .Some(v) { entries.push(toml.Entry { key: key.clone(), value: v }) }
+    }
+    let overrides = files.Overrides.parse(toml.Value.Table { entries }) ?? files.Overrides {}
+    let vars: Vec<str> = []
+    let has_path = false
+    for (key, value) in env.vars {
+        if key.starts_with("FORGE_") { continue }
+        if key == "PATH" { has_path = true }
+        vars.push("$key=$value")
+    }
+    if !has_path { vars.push("PATH=${std.text.join(env.path_entries, ":")}") }
+    .Some(LspLookup {
+        registry: files.Registry.with_overrides(overrides), env: vars, path_entries: env.path_entries.clone()
+        max_servers: core.config.int_at("lsp.max_servers")
+        idle_ns: core.config.int_at("lsp.idle_shutdown_secs") * 1_000_000_000
+        definition_timeout_ns: std.num.clamp(core.config.int_at("lsp.definition_timeout_ms"), 100, 30_000) * 1_000_000
+        initialize_timeout_ns: std.num.max(core.config.int_at("lsp.initialize_timeout_secs"), 1) * 1_000_000_000
+    })
 }
 
 pub fn Core.find_definition_at(mut core: Core, session: proto.Id, request: u64, move symbol: str, position: Option<editor_wire.WirePosition>, move text: Option<str>) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
     let .Some(editor) = core.editors.get_view(session) else { return }
+    if editor.external.is_some() {
+        let _ = core.editor_send(session, .Definitions { request_id: request, symbol, places: [], note: .Some("this file is outside the checkout") })
+        return
+    }
     let .Ok((workspace, path)) = core.editor_target(session) else {
         let _ = core.editor_send(session, .Definitions { request_id: request, symbol, places: [], note: .Some("The buffer is not open") })
         return
@@ -41,6 +86,7 @@ pub fn Core.find_definition_at(mut core: Core, session: proto.Id, request: u64, 
         session, slot: editor.slot, request, root: ws.path.clone(), path, symbol, ctags, scip, position: caret, buffer: text
         syntax: core.config.bool_at("definitions.syntax")
         timeout_ms: std.num.clamp(core.config.int_at("definitions.timeout_ms"), 200, 30_000)
+        lsp: core.lsp_lookup()
     }
     if editor.looking_up {
         let _ = core.editors.modify(session) { e => e.next_lookup = .Some(lookup.clone()) }
@@ -64,11 +110,13 @@ pub fn Core.finish_definition(mut core: Core, lookup: DefinitionLookup, move ans
     let session = lookup.session
     let .Some(editor) = core.editors.get_view(session) else { return }
     if editor.slot != lookup.slot { return }
+    let workspace_id = editor.workspace_id
     let next = editor.next_lookup.clone()
     let _ = core.editors.modify(session) { e => e.looking_up = false; e.next_lookup = .None }
     if move next is .Some(newer) { core.submit_lookup(move newer); return }
     if core.editor_target(session) is .Ok(target) && target.1 == lookup.path {
-        let _ = core.editor_send(session, answer)
+        let minted = core.mint_places(workspace_id, move answer)
+        let _ = core.editor_send(session, minted)
     }
 }
 
@@ -78,14 +126,21 @@ priv const HEURISTIC: u8 = 0
 priv const SYNTACTIC: u8 = 1
 priv const INDEXED: u8 = 2
 priv const LOCAL: u8 = 3
+priv const SEMANTIC: u8 = 4
 
-/// Asks SCIP, the tree-sitter index, ctags and the grep heuristic in that order, and stops at the
-/// first authoritative answer that names something.
-pub fn DefinitionLookup.resolve(q: DefinitionLookup, syntax_cache: view std.sync.Shared<std.sync.Mutex<syntax.Cache>>) -> editor_wire.DaemonMessage needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, syntax.Ts } {
+/// Asks a language server, SCIP, the tree-sitter index, ctags and the grep heuristic in that order,
+/// and stops at the first authoritative answer that names something.
+pub fn DefinitionLookup.resolve(q: DefinitionLookup, shared: view WorkerShared) -> editor_wire.DaemonMessage needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, syntax.Ts } {
     let limit: u64 = 40
     let deadline = syntax.deadline_after_ms(q.timeout_ms)
     let root = std.sys.Fs.resolve(q.root) ?? q.root.clone()
     let answer = DefinitionAnswer {}
+    if q.lsp is .Some(l) && q.position is .Some((line, column)) {
+        let found = lsp_definitions(q, l, root, line, column, limit, shared)
+        for n in found.notes { answer.notes.push(n.clone()) }
+        for place in found.places { answer.add_place(place, SEMANTIC) }
+        if !found.places.is_empty() { return q.reply(move answer, .Some("lsp")) }
+    }
     if q.scip is .Some(query) {
         let indexed = files.scip_definitions(root, q.path, q.symbol, limit, query)
         if indexed.note is .Some(n) { answer.notes.push(n.clone()) }
@@ -94,7 +149,7 @@ pub fn DefinitionLookup.resolve(q: DefinitionLookup, syntax_cache: view std.sync
     }
     if q.syntax && !syntax.expired(deadline) {
         let lookup = syntax.Lookup { root: root.clone(), source: q.path.clone(), symbol: q.symbol.clone(), position: q.position, buffer: q.buffer.clone(), limit, deadline }
-        if (try syntax.find(syntax_cache, lookup)) is .Ok(parsed) {
+        if (try syntax.find(shared.syntax_cache, lookup)) is .Ok(parsed) {
             answer.truncated = answer.truncated || parsed.truncated
             for c in parsed.candidates {
                 let rank = match c.confidence { .Local => LOCAL, .Syntactic => SYNTACTIC, .Heuristic => HEURISTIC }
@@ -131,17 +186,26 @@ priv struct DefinitionAnswer {
 
 /// The same file and line from two providers keeps the higher confidence and the known column.
 priv fn DefinitionAnswer.add(mut answer: DefinitionAnswer, path: str, line: u32, column: u32, text: str, rank: u8) {
+    answer.add_place(editor_wire.WirePlace { path: path.clone(), line, column, text: text.clone() }, rank)
+}
+
+priv fn DefinitionAnswer.add_place(mut answer: DefinitionAnswer, place: editor_wire.WirePlace, rank: u8) {
+    let path = place.path.clone()
+    let line = place.line
+    let column = place.column
     for i in 0..answer.places.len() {
         if answer.places[i].place.path != path || answer.places[i].place.line != line { continue }
         if rank > answer.places[i].rank {
             let kept = if column == 0 { answer.places[i].place.column } else { column }
-            answer.places[i] = Ranked { place: editor_wire.WirePlace { path: path.clone(), line, column: kept, text: text.clone() }, rank }
+            let better = place.clone()
+            better.column = kept
+            answer.places[i] = Ranked { place: better, rank }
         } else if answer.places[i].place.column == 0 {
             answer.places[i].place.column = column
         }
         return
     }
-    answer.places.push(Ranked { place: editor_wire.WirePlace { path: path.clone(), line, column, text: text.clone() }, rank })
+    answer.places.push(Ranked { place: place.clone(), rank })
 }
 
 priv fn DefinitionAnswer.merge(mut answer: DefinitionAnswer, found: files.SearchResults, rank: u8, scalar_columns: bool) {
@@ -189,9 +253,11 @@ test "definition columns on the editor wire count supplementary characters twice
 }
 
 test "SCIP is opt-in and only a fresh reference bypasses the fallback list" {
-    provide { std.sys.Host, syntax.Ts } {
-        let cache = syntax.shared_cache()
-        defer std.sync.Shared.release_mutex(move cache)
+    provide { std.sys.Host, std.sys.Threads.Live, syntax.Ts, lsp.LspSys } {
+        let servers = lsp.Service.start()?
+        defer servers.stop()
+        let cache = WorkerShared { syntax_cache: syntax.shared_cache(), lsp_sink: servers.sink.share(), lsp_waker: servers.waker.share() }
+        defer cache.release()
         let dir = std.r#test.TempDir.with_prefix("scip-wire")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -212,9 +278,11 @@ test "SCIP is opt-in and only a fresh reference bypasses the fallback list" {
 }
 
 test "a binding in scope at the caret is decided by the parse and followed without a list" {
-    provide { std.sys.Host, syntax.Ts } {
-        let cache = syntax.shared_cache()
-        defer std.sync.Shared.release_mutex(move cache)
+    provide { std.sys.Host, std.sys.Threads.Live, syntax.Ts, lsp.LspSys } {
+        let servers = lsp.Service.start()?
+        defer servers.stop()
+        let cache = WorkerShared { syntax_cache: syntax.shared_cache(), lsp_sink: servers.sink.share(), lsp_waker: servers.waker.share() }
+        defer cache.release()
         let dir = std.r#test.TempDir.with_prefix("syntax-wire")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -227,5 +295,223 @@ test "a binding in scope at the caret is decided by the parse and followed witho
         assert places.len() == 1 && places[0].line == 2 && places[0].column == 10
         q.syntax = false
         assert q.resolve(cache) is .Definitions { exact: false, .. }
+    }
+}
+
+priv struct LspFound {
+    priv places: Vec<editor_wire.WirePlace> = []
+    priv notes: Vec<str> = []
+}
+
+priv fn lsp_note(text: str) -> LspFound { LspFound { notes: [text.clone()] } }
+
+/// A bare name is looked up on the login shell's `PATH`, like an agent CLI.
+priv fn lsp_command(command: str, path_entries: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    if command.starts_with("/") {
+        let st = std.sys.Fs.stat(command) ?? return .None
+        return if st.kind is .File { .Some(command.clone()) } else { .None }
+    }
+    if command.contains("/") { return .None }
+    for dir in path_entries {
+        if dir.is_empty() { continue }
+        let candidate = std.path.join(dir, command)
+        let .Ok(st) = try std.sys.Fs.stat(candidate) else { continue }
+        if st.kind is .File && (st.mode & 73) != 0 { return .Some(candidate) }
+    }
+    .None
+}
+
+/// Line `index` (0-based) of a text file within the document budget, trimmed and clamped.
+priv fn declaring_line(path: str, index: u32) -> str needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) ?? return ""
+    if !(st.kind is .File) || st.len > files.MAX_FILE_BYTES { return "" }
+    let text = std.sys.Fs.read_text(path) ?? return ""
+    let lines = text.lines()
+    if index.to_u64() >= lines.len() { return "" }
+    let line = lines[index.to_u64()].trim()
+    if line.len() <= 512 { line } else { line[..line.floor_char_boundary(512)].clone() }
+}
+
+/// Go to definition through the language server for the source's language, as the first link of
+/// the chain. Places inside the checkout are relative; one outside it travels as its canonical
+/// path with `external` set, for the reactor to mint the id the editor echoes.
+priv fn lsp_definitions(q: DefinitionLookup, l: LspLookup, root: str, line: u32, column: u32, limit: u64, shared: view WorkerShared) -> LspFound needs { std.sys.Fs, std.sys.Clock } {
+    let specs = l.registry.servers_for_path(q.path)
+    if specs.is_empty() { return LspFound {} }
+    let spec = specs[0].clone()
+    let .Some(language) = l.registry.language_for_path(q.path) else { return LspFound {} }
+    let file = std.path.join(root, q.path)
+    let server_root = files.find_root(spec, root, file, { p => std.sys.Fs.exists(p) ?? false })
+    let .Some(command) = lsp_command(spec.command, l.path_entries) else { return lsp_note("${spec.id} is not installed (${spec.command})") }
+    let probe_program = match spec.probe.command {
+        .Some(other) => match lsp_command(other, l.path_entries) {
+            .Some(p) => p
+            .None => return lsp_note("${spec.id} is not installed ($other)")
+        }
+        .None => command.clone()
+    }
+    let text = match q.buffer {
+        .Some(t) => t.clone()
+        .None => match (try files.read_file(root, q.path)) { .Ok(f) => f.text, .Err(_) => return LspFound {} }
+    }
+    let ask = lsp.Ask {
+        server: spec.id.clone(), command, args: spec.args.clone(), probe_program, probe_args: spec.probe.args.clone(), probe_expect: spec.probe.expect.clone()
+        root: server_root, file, language_id: language.lsp_id(), text
+        line: if line > 0 { line - 1 } else { 0 }, character: if column > 0 { column - 1 } else { 0 }
+        env: l.env.clone(), initialization_options: spec.initialization_options.clone(), settings: spec.settings.clone()
+        max_servers: l.max_servers, idle_ns: l.idle_ns, definition_timeout_ns: l.definition_timeout_ns, initialize_timeout_ns: l.initialize_timeout_ns
+        deadline: std.perf.now_ns() + q.timeout_ms * 1_000_000
+    }
+    let answer = lsp.ask(shared.lsp_sink, shared.lsp_waker, move ask)
+    let found = LspFound {}
+    if answer.note is .Some(n) { found.notes.push(n.clone()) }
+    for loc in answer.locations {
+        if found.places.len() >= limit { break }
+        // A location that no longer exists is dropped rather than offered.
+        let .Ok(path) = try std.sys.Fs.resolve(loc.path) else { continue }
+        let text = declaring_line(path, loc.line)
+        let line = loc.line + 1
+        let column = loc.character + 1
+        if path.starts_with("$root/") {
+            found.places.push(editor_wire.WirePlace { path: path[root.len() + 1..].clone(), line, column, text })
+        } else {
+            found.places.push(editor_wire.WirePlace { path, line, column, text, external: .Some(0) })
+        }
+    }
+    found
+}
+
+/// External places remembered; the oldest id stops resolving past this.
+priv const MAX_EXTERNAL: u64 = 512
+
+/// A file outside the checkout that a language server named. The editor only ever echoes the id:
+/// it never sends a path back for the daemon to open.
+pub struct ExternalPlace {
+    pub id: u64
+    pub workspace_id: proto.Id
+    /// Canonical, absolute.
+    pub path: str
+    /// What the editor and the tab show (`~/.cargo/registry/…`).
+    pub display: str
+}
+
+/// `path` with the home directory written as `~`.
+priv fn Core.display_path(core: Core, path: str) -> str {
+    let vars = match core.env { .Some(env) => env.vars.clone(), .None => [] }
+    let .Some(home) = env_value(vars, "HOME") else { return path.clone() }
+    if !home.is_empty() && path.starts_with("$home/") { return "~/${path[home.len() + 1..]}" }
+    path.clone()
+}
+
+pub fn Core.mint_place(mut core: Core, workspace_id: proto.Id, path: str) -> ExternalPlace {
+    for p in core.external_places { if p.workspace_id == workspace_id && p.path == path { return p.clone() } }
+    core.next_external += 1
+    let place = ExternalPlace { id: core.next_external, workspace_id, path: path.clone(), display: core.display_path(path) }
+    if core.external_places.len() >= MAX_EXTERNAL { let _ = try core.external_places.remove(0) }
+    core.external_places.push(place.clone())
+    place
+}
+
+pub fn Core.external_place(core: Core, workspace_id: proto.Id, id: u64) -> Option<ExternalPlace> {
+    for p in core.external_places { if p.id == id && p.workspace_id == workspace_id { return .Some(p.clone()) } }
+    .None
+}
+
+/// Gives every place outside the checkout the id `OpenPath` will echo, and its display path.
+pub fn Core.mint_places(mut core: Core, workspace_id: proto.Id, move answer: editor_wire.DaemonMessage) -> editor_wire.DaemonMessage {
+    match move answer {
+        .Definitions { request_id, symbol, places, source, truncated, exact, note } => {
+            let minted: Vec<editor_wire.WirePlace> = []
+            for place in places {
+                let p = place.clone()
+                if place.external.is_some() {
+                    let known = core.mint_place(workspace_id, place.path)
+                    p.external = .Some(known.id)
+                    p.path = known.display.clone()
+                }
+                minted.push(p)
+            }
+            .Definitions { request_id, symbol, places: minted, source, truncated, exact, note }
+        }
+        other => other
+    }
+}
+
+/// A read-only editor for a file outside the checkout, read with the file's own directory as the
+/// root so the document budget and the binary check are the ones every other read gets.
+pub fn Core.open_external_editor(mut core: Core, workspace_id: proto.Id, place: ExternalPlace, move target: EditorReveal) -> Result<(), proto.ProtocolError> needs { pty.PtySys, std.os.Libc } {
+    let .Ok(dir) = try std.path.parent(place.path) else { return .Err(proto.ProtocolError.invalid_request("not a file")) }
+    let .Ok(name) = try std.path.file_name(place.path) else { return .Err(proto.ProtocolError.invalid_request("not a file")) }
+    let vars = match core.env { .Some(env) => env.vars.clone(), .None => [] }
+    let program = EditorProgram { configured: core.config.str_at("editor.executable").trim(), path: env_value(vars, "PATH") ?? "", exe_dir: core.exe_dir.clone() }
+    let job = Job.EditorOpen { reply: .None, workspace_id, root: dir, path: name, line: .Some(target.line), read_only: true, autosave: false, program, reveal: .Some(target), external: .Some(place.clone()) }
+    if !core.jobs.submit(move job) { return .Err(proto.ProtocolError.internal("the daemon is shutting down")) }
+    .Ok(())
+}
+
+/// Answers every definition with `FAKE_TARGET`, line 2, character 4.
+priv const DEFINITION_FAKE: str = r#"
+if (process.argv.includes("--version")) { console.log("fake-lsp"); process.exit(0); }
+let buffer = Buffer.alloc(0);
+const send = (m: unknown) => { const b = Buffer.from(JSON.stringify(m)); process.stdout.write(Buffer.concat([Buffer.from(`Content-Length: ${b.length}\r\n\r\n`), b])); };
+process.stdin.on("data", (chunk: Buffer) => {
+  buffer = Buffer.concat([buffer, chunk]);
+  for (;;) {
+    const end = buffer.indexOf("\r\n\r\n");
+    if (end < 0) return;
+    const length = Number(/Content-Length: (\d+)/i.exec(buffer.subarray(0, end).toString())?.[1]);
+    if (buffer.length < end + 4 + length) return;
+    const m = JSON.parse(buffer.subarray(end + 4, end + 4 + length).toString());
+    buffer = buffer.subarray(end + 4 + length);
+    if (m.method === "initialize") send({ jsonrpc: "2.0", id: m.id, result: { capabilities: {} } });
+    if (m.method === "textDocument/definition") send({ jsonrpc: "2.0", id: m.id, result: { uri: "file://" + process.env.FAKE_TARGET, range: { start: { line: 1, character: 3 }, end: { line: 1, character: 4 } } } });
+    if (m.method === "shutdown") send({ jsonrpc: "2.0", id: m.id, result: null });
+    if (m.method === "exit") process.exit(0);
+  }
+});
+"#
+
+priv fn lsp_fixture_lookup(root: str, target: str) -> LspLookup needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    std.sys.Fs.write("$root/fake.ts", std.bytes.of_str(DEFINITION_FAKE))?
+    let bun = std.sys.which("bun", .AllowScripts) ?? "bun"
+    let config = toml.parse("[servers.fake]\ncommand = \"$bun\"\nargs = [\"$root/fake.ts\"]\nprobe = { args = [\"$root/fake.ts\", \"--version\"], expect = \"fake-lsp\" }\n[languages.rust]\nservers = [\"fake\"]\n") ?? toml.Value.Table { entries: [] }
+    let overrides = files.Overrides.parse(config) ?? files.Overrides {}
+    let path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    LspLookup {
+        registry: files.Registry.with_overrides(overrides), env: ["PATH=$path", "FAKE_TARGET=$target"], path_entries: std.text.split(path, ":")
+        max_servers: 4, idle_ns: 0, definition_timeout_ns: 5_000_000_000, initialize_timeout_ns: 10_000_000_000
+    }
+}
+
+test "a language server decides first, and a place outside the checkout travels as external" {
+    provide { std.sys.Host, std.sys.Threads.Live, syntax.Ts, lsp.LspSys } {
+        let servers = lsp.Service.start()?
+        defer servers.stop()
+        let cache = WorkerShared { syntax_cache: syntax.shared_cache(), lsp_sink: servers.sink.share(), lsp_waker: servers.waker.share() }
+        defer cache.release()
+        let dir = std.r#test.TempDir.with_prefix("lsp-wire")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        std.sys.write_text("$root/a.rs", "fn main() {}\nfn helper() {}\n")?
+        let outside = std.r#test.TempDir.with_prefix("lsp-dep")?
+        defer std.r#test.TempDir.close_quiet(move outside)
+        let dep = "${std.sys.Fs.resolve(outside.path())?}/dep.rs"
+        std.sys.write_text(dep, "\n    pub fn dep() {}\n")?
+        let inside = DefinitionLookup { session: proto.Id.none(), slot: 1, request: 2, root: root.clone(), path: "a.rs", symbol: "helper", ctags: .None, position: .Some((1, 4)), timeout_ms: 10_000 }
+        inside.lsp = .Some(lsp_fixture_lookup(root, "$root/a.rs")?)
+        let .Definitions { source, places, exact, .. } = inside.resolve(cache) else { assert false; return }
+        assert source == "lsp" && exact
+        assert places.len() == 1 && places[0].path == "a.rs" && places[0].line == 2 && places[0].column == 4
+        assert places[0].text == "fn helper() {}" && places[0].external.is_none()
+        // Another checkout, so another server: the first was started pointing at `a.rs`.
+        let other = std.r#test.TempDir.with_prefix("lsp-other")?
+        defer std.r#test.TempDir.close_quiet(move other)
+        let second = std.sys.Fs.resolve(other.path())?
+        std.sys.write_text("$second/a.rs", "fn main() {}\n")?
+        let away = DefinitionLookup { session: proto.Id.none(), slot: 1, request: 3, root: second.clone(), path: "a.rs", symbol: "dep", ctags: .None, position: .Some((1, 4)), timeout_ms: 10_000 }
+        away.lsp = .Some(lsp_fixture_lookup(second, dep)?)
+        let .Definitions { places: far, .. } = away.resolve(cache) else { assert false; return }
+        assert far.len() == 1 && far[0].path == dep && far[0].external == .Some(0)
+        assert far[0].text == "pub fn dep() {}"
     }
 }

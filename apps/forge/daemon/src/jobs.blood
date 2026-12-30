@@ -34,7 +34,7 @@ pub linear enum Job {
     ListNames { reply: Reply, workspace_id: proto.Id, root: str, generation: u64, search: Option<NameQuery> }
     Git(GitJob)
     Worktree(WorktreeJob)
-    EditorOpen { reply: Option<Reply>, workspace_id: proto.Id, root: str, path: str, line: Option<u32>, read_only: bool, autosave: bool, program: EditorProgram, reveal: Option<EditorReveal> }
+    EditorOpen { reply: Option<Reply>, workspace_id: proto.Id, root: str, path: str, line: Option<u32>, read_only: bool, autosave: bool, program: EditorProgram, reveal: Option<EditorReveal>, external: Option<ExternalPlace> = .None }
     EditorSave { session_id: proto.Id, request_id: u64, root: str, path: str, text: str, expected: str }
     EditorRead { session_id: proto.Id, root: str, path: str, purpose: EditorReadFor }
     Definition(DefinitionLookup)
@@ -83,7 +83,7 @@ pub linear enum Done {
     Listed { reply: Reply, body: Result<proto.Response, proto.ProtocolError>, workspace_id: proto.Id, root: str, generation: u64, tree: Option<files.FileTree> }
     Git(GitDone)
     Worktree(WorktreeDone)
-    EditorOpened { reply: Option<Reply>, workspace_id: proto.Id, opened: Result<EditorBuffer, proto.ProtocolError>, line: Option<u32>, read_only: bool, autosave: bool, reveal: Option<EditorReveal> }
+    EditorOpened { reply: Option<Reply>, workspace_id: proto.Id, opened: Result<EditorBuffer, proto.ProtocolError>, line: Option<u32>, read_only: bool, autosave: bool, reveal: Option<EditorReveal>, external: Option<ExternalPlace> = .None }
     EditorSaved { session_id: proto.Id, request_id: u64, path: str, text: str, outcome: SaveOutcome }
     EditorRead { session_id: proto.Id, path: str, purpose: EditorReadFor, read: DiskRead }
     Definition { lookup: DefinitionLookup, answer: editor_wire.DaemonMessage }
@@ -124,12 +124,35 @@ pub linear struct Jobs {
     pub pty_hold: std.sync.Sink<PtyEvent>
     /// Parsed definitions every worker's lookups share.
     pub syntax_cache: std.sync.Shared<std.sync.Mutex<syntax.Cache>>
+    /// The thread that runs every language server a lookup starts.
+    pub lsp: lsp.Service
+}
+
+/// What every worker reaches besides its job: the definition cache and the language servers.
+pub linear struct WorkerShared {
+    pub syntax_cache: std.sync.Shared<std.sync.Mutex<syntax.Cache>>
+    pub lsp_sink: std.sync.Sink<lsp.Command>
+    pub lsp_waker: std.sys.Waker
+}
+
+pub fn WorkerShared.release(move w: WorkerShared) {
+    let WorkerShared { syntax_cache, lsp_sink, lsp_waker } = move w
+    std.sync.Shared.release_mutex(move syntax_cache)
+    std.sync.Sink.release(move lsp_sink)
+    std.sys.Waker.release(move lsp_waker)
 }
 
 /// Opens the channels and starts the pool. Workers see the daemon's environment as it was at
 /// startup, through `std.sys.Env.Fixed`: the live service is not shareable across threads.
-pub fn Jobs.start(mut poll: std.sys.Poller, log: Log) -> Jobs needs { std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, pty.PtySys, Posix, files.RenameSys, syntax.Ts, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError } {
-    let waker = poll.waker(std.sys.Token { raw: WAKE_TOKEN })?
+pub fn Jobs.start(mut poll: std.sys.Poller, log: Log) -> Jobs needs { std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, pty.PtySys, Posix, files.RenameSys, syntax.Ts, lsp.LspSys, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError } {
+    let language_servers = lsp.Service.start()?
+    let waker = match (try poll.waker(std.sys.Token { raw: WAKE_TOKEN })) {
+        .Ok(w) => w
+        .Err(e) => {
+            language_servers.stop()
+            fail e
+        }
+    }
     let pty: std.sync.Channel<PtyEvent> = std.sync.Channel.new(PTY_QUEUE)
     let pty_hold = pty.sink()
     let jobs = Jobs {
@@ -142,6 +165,7 @@ pub fn Jobs.start(mut poll: std.sys.Poller, log: Log) -> Jobs needs { std.sys.Th
         reaper: Reaper.start(log)
         pty_hold
         syntax_cache: syntax.shared_cache()
+        lsp: language_servers
     }
     let env = std.sys.EnvMap.from_entries_in(std.sys.EnvMap.empty().case_mode(), std.sys.Env.vars_bytes()) ?? std.sys.EnvMap.empty()
     for _ in 0..WORKERS {
@@ -149,7 +173,7 @@ pub fn Jobs.start(mut poll: std.sys.Poller, log: Log) -> Jobs needs { std.sys.Th
         let sink = jobs.done.sink()
         let w = jobs.waker.share()
         let reaped = jobs.reaper.sink()
-        let cache = jobs.syntax_cache.share()
+        let cache = WorkerShared { syntax_cache: jobs.syntax_cache.share(), lsp_sink: jobs.lsp.sink.share(), lsp_waker: jobs.lsp.waker.share() }
         let spawned = std.sys.Thread.spawn((rx, sink, w, env.clone(), log, reaped, cache), { move args => {
             let (rx, sink, w, env, log, reaped, cache) = move args
             worker_main(move rx, move sink, move w, move env, log, move reaped, move cache)
@@ -159,7 +183,7 @@ pub fn Jobs.start(mut poll: std.sys.Poller, log: Log) -> Jobs needs { std.sys.Th
             .Err(e) => {
                 let std.sys.Thread.SpawnError { arg, error } = move e
                 let (rx, sink, w, _, _, reaped, cache) = move arg
-                std.sync.Shared.release_mutex(move cache)
+                cache.release()
                 std.sync.Sink.release(move reaped)
                 std.sync.Receiver.release(move rx)
                 std.sync.Sink.release(move sink)
@@ -171,7 +195,7 @@ pub fn Jobs.start(mut poll: std.sys.Poller, log: Log) -> Jobs needs { std.sys.Th
     jobs
 }
 
-priv fn worker_main(move rx: std.sync.Receiver<Job>, move sink: std.sync.Sink<Done>, move waker: std.sys.Waker, move env: std.sys.EnvMap, log: Log, move reaped: std.sync.Sink<u32>, move cache: std.sync.Shared<std.sync.Mutex<syntax.Cache>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, pty.PtySys, Posix, files.RenameSys, syntax.Ts, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns } {
+priv fn worker_main(move rx: std.sync.Receiver<Job>, move sink: std.sync.Sink<Done>, move waker: std.sys.Waker, move env: std.sys.EnvMap, log: Log, move reaped: std.sync.Sink<u32>, move cache: WorkerShared) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, pty.PtySys, Posix, files.RenameSys, syntax.Ts, lsp.LspSys, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns } {
     provide { std.sys.Env.Fixed(move env) } {
         loop {
             let next: Option<Job> = try { .Some(rx.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
@@ -190,7 +214,7 @@ priv fn worker_main(move rx: std.sync.Receiver<Job>, move sink: std.sync.Sink<Do
     std.sync.Sink.release(move sink)
     std.sys.Waker.release(move waker)
     std.sync.Sink.release(move reaped)
-    std.sync.Shared.release_mutex(move cache)
+    cache.release()
 }
 
 /// Queues `job`; false (and the job's resources released) once the pool has shut down.
@@ -205,7 +229,7 @@ pub fn Jobs.submit(mut jobs: Jobs, move job: Job) -> bool needs { pty.PtySys, st
 }
 
 /// `reaped` takes the pids of children a capture disowned.
-pub fn run_job(move job: Job, log: Log, reaped: std.sync.Sink<u32>, syntax_cache: view std.sync.Shared<std.sync.Mutex<syntax.Cache>>) -> Done needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random, std.os.Libc, pty.PtySys, Posix, files.RenameSys, syntax.Ts, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns } {
+pub fn run_job(move job: Job, log: Log, reaped: std.sync.Sink<u32>, shared: view WorkerShared) -> Done needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random, std.os.Libc, pty.PtySys, Posix, files.RenameSys, syntax.Ts, lsp.LspSys, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns } {
     match move job {
         .CaptureEnv { shell, term, terminfo_dir } => {
             let env = capture_environment(shell, reaped)
@@ -283,14 +307,14 @@ pub fn run_job(move job: Job, log: Log, reaped: std.sync.Sink<u32>, syntax_cache
         }
         .Git(job) => .Git(run_git_job(move job))
         .Worktree(w) => .Worktree(run_worktree_job(move w, log))
-        .EditorOpen { reply, workspace_id, root, path, line, read_only, autosave, program, reveal } => .EditorOpened { reply, workspace_id, opened: read_editor_buffer(root, path, program), line, read_only, autosave, reveal }
+        .EditorOpen { reply, workspace_id, root, path, line, read_only, autosave, program, reveal, external } => .EditorOpened { reply, workspace_id, opened: read_editor_buffer(root, path, program), line, read_only, autosave, reveal, external }
         .EditorSave { session_id, request_id, root, path, text, expected } => {
             let outcome = save_editor_buffer(root, path, text, expected)
             .EditorSaved { session_id, request_id, path, text, outcome }
         }
         .EditorRead { session_id, root, path, purpose } => .EditorRead { session_id, path: path.clone(), purpose, read: read_editor_disk(root, path) }
         .Definition(lookup) => {
-            let answer = lookup.resolve(syntax_cache)
+            let answer = lookup.resolve(shared)
             .Definition { lookup, answer }
         }
         .Graph(work) => .Graph(run_graph(move work))
@@ -396,8 +420,9 @@ pub fn drop_done(move done: Done) needs { pty.PtySys, std.os.Libc } {
 
 /// Closes the queue, lets each worker finish its job, and joins them.
 pub fn Jobs.shutdown(move jobs: Jobs) needs { pty.PtySys, std.os.Libc } {
-    let Jobs { queue, done, pty, waker, workers, stop, reaper, pty_hold, syntax_cache } = move jobs
+    let Jobs { queue, done, pty, waker, workers, stop, reaper, pty_hold, syntax_cache, lsp } = move jobs
     std.sync.Shared.release_mutex(move syntax_cache)
+    lsp.stop()
     std.sync.Sink.release(move pty_hold)
     std.sync.Shared.release_atomic(move stop)
     std.sync.Channel.close(queue)

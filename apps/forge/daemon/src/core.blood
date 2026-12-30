@@ -120,6 +120,9 @@ pub linear struct Core {
     pub removing: Set<proto.Id> = Set.new()
     pub status_checks: Map<proto.Id, u64> = Map.new()
     pub file_index: FileIndex = FileIndex {}
+    /// Files outside a checkout that a language server named, by the id `OpenPath` echoes.
+    pub external_places: Vec<ExternalPlace> = []
+    pub next_external: u64 = 0
     pub env: Option<proto.ResolvedEnvironment> = .None
     pub term: Option<TermSelection> = .None
     pub env_waiters: Vec<Deferred> = []
