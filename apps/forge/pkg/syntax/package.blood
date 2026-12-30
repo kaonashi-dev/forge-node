@@ -1,0 +1,30 @@
+Package {
+    name: "forge_syntax"
+    caps: [.Fs, .Process, .Env, .Clock]
+    ffi: .Some { value: Ffi {
+        symbols: ["ts_*", "forge_ts_*", "tree_sitter_*"]
+        common: Link {
+            c_sources: [
+                "vendor/tree-sitter/src/lib.c"
+                "vendor/rust/src/parser.c"
+                "vendor/rust/src/scanner.c"
+                "vendor/javascript/src/parser.c"
+                "vendor/javascript/src/scanner.c"
+                "vendor/python/src/parser.c"
+                "vendor/python/src/scanner.c"
+                "vendor/go/src/parser.c"
+                "vendor/typescript/typescript/src/parser.c"
+                "vendor/typescript/typescript/src/scanner.c"
+                "vendor/typescript/tsx/src/parser.c"
+                "vendor/typescript/tsx/src/scanner.c"
+                "native/syntax_shim.c"
+            ]
+            include_dirs: ["vendor/tree-sitter/include", "vendor/tree-sitter/src"]
+            c_flags: ["-std=c11", "-O2", "-D_POSIX_C_SOURCE=200809L", "-D_DEFAULT_SOURCE", "-Wno-unused-parameter", "-Wno-incompatible-pointer-types"]
+        }
+    } }
+    deps: [
+        Dep { name: "forge_files", source: .Path { path: "../files" }, caps: [.Fs, .Process, .Env, .Clock] }
+        Dep { name: "forge_git", source: .Path { path: "../git" }, caps: [.Process, .Env, .Clock, .Fs] }
+    ]
+}

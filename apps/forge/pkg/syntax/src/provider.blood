@@ -1,0 +1,402 @@
+/// Go to definition from a parse, asked lazily: a lookup greps the checkout for files that contain
+/// the word, parses the closest of them within a budget, and keeps each file's definitions until
+/// it changes. A binding in scope at the caret is answered from the source file alone.
+namespace syntax
+
+/// Files a lookup reads definitions from, cached or not.
+pub const MAX_FILES_VISITED: u64 = 2048
+/// Files a lookup parses; the rest must come from the cache.
+pub const MAX_FILES_PARSED: u64 = 256
+/// Bytes a lookup parses.
+pub const MAX_BYTES_PARSED: u64 = 16 * 1024 * 1024
+/// `git grep -l` output kept: about twenty thousand paths.
+priv const MAX_GREP_BYTES: u64 = 1024 * 1024
+pub const CACHE_ENTRIES: u64 = 8192
+pub const CACHE_BYTES: u64 = 32 * 1024 * 1024
+
+/// How much a candidate can be trusted, worst first.
+@derive(Copy, Eq)
+pub enum Confidence {
+    /// A line that looks like a declaration.
+    Heuristic
+    /// A parse says this is a declaration of that name.
+    Syntactic
+    /// A binding in scope at the caret.
+    Local
+}
+
+pub struct Candidate {
+    /// Workspace-relative.
+    pub path: str
+    /// 1-based.
+    pub line: u32
+    /// 1-based UTF-16 column of the name.
+    pub column: u32
+    pub text: str
+    pub confidence: Confidence
+}
+
+pub struct Answer {
+    pub candidates: Vec<Candidate> = []
+    /// A budget ran out before the provider saw everything.
+    pub truncated: bool = false
+    /// Non-empty and trustworthy enough that later providers add only noise.
+    pub authoritative: bool = false
+}
+
+pub struct Lookup {
+    /// Canonical checkout root.
+    pub root: str
+    /// Workspace-relative path of the file the caret is in.
+    pub source: str
+    /// Already validated as an identifier: never a pattern.
+    pub symbol: str
+    /// 1-based line and UTF-16 column of the caret.
+    pub position: Option<(u32, u32)> = .None
+    /// The editor's unsaved text of `source`, when it differs from disk.
+    pub buffer: Option<str> = .None
+    pub limit: u64
+    /// `Ts.now()` nanoseconds; 0 for none.
+    pub deadline: u64 = 0
+}
+
+/// Why the scan stopped before it saw every file, mildest first.
+@derive(Copy, Eq)
+priv enum Cut { None, Limit, Budget }
+
+priv fn Cut.rank(c: Cut) -> u8 { match c { .None => 0, .Limit => 1, .Budget => 2 } }
+
+priv fn Cut.max(a: Cut, b: Cut) -> Cut { if b.rank() > a.rank() { b } else { a } }
+
+priv struct Scan {
+    priv parser: Parser
+    priv visited: u64 = 0
+    priv parsed_files: u64 = 0
+    priv parsed_bytes: u64 = 0
+}
+
+priv enum FileDefinitions {
+    Found(Vec<Definition>)
+    /// Gone, not a regular file, too large or not UTF-8.
+    Skipped
+    /// Not cached, and this lookup has parsed all it may.
+    OverBudget
+    /// The deadline passed.
+    Stopped
+}
+
+/// The grammar id `path` parses with, when one is compiled in.
+pub fn grammar_for(registry: files.Registry, path: str) -> Option<(files.Language, str)> {
+    let .Some(language) = registry.language_for_path(path) else { return .None }
+    let .Some(grammar) = language.grammar.clone() else { return .None }
+    for id in GRAMMARS { if id == grammar { return .Some((language, grammar)) } }
+    .None
+}
+
+/// Whether a workspace path is in a language this provider parses.
+pub fn supports(path: str) -> bool { grammar_for(files.Registry.builtin(), path).is_some() }
+
+/// A workspace-relative path that names nothing outside the checkout lexically.
+priv fn is_plain_relative(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") { return false }
+    for part in std.text.split(path, "/") { if part == ".." { return false } }
+    true
+}
+
+pub fn find(mut cache: Cache, q: Lookup) -> Answer needs { Ts, std.sys.Fs, std.sys.Process, std.sys.Env } fails { files.FsError } {
+    let .Some(parser) = Ts.parser_new() else { return Answer {} }
+    let grammars = Grammars {}
+    let result = try lookup(mut cache, q, parser, mut grammars)
+    grammars.close()
+    Ts.parser_delete(parser)
+    result?
+}
+
+priv fn truncated() -> Answer { Answer { truncated: true } }
+
+priv fn lookup(mut cache: Cache, q: Lookup, parser: Parser, mut grammars: Grammars) -> Answer needs { Ts, std.sys.Fs, std.sys.Process, std.sys.Env } fails { files.FsError } {
+    let registry = files.Registry.builtin()
+    if !is_plain_relative(q.source) { fail files.FsError.EscapesWorkspace(q.source.clone()) }
+    let .Some((source_language, source_grammar)) = grammar_for(registry, q.source) else { return Answer {} }
+    let .Some(source_index) = grammars.get(source_grammar) else { return Answer {} }
+    let source_compiled = grammars.at(source_index)
+    if expired(q.deadline) { return truncated() }
+    let scan = Scan { parser }
+
+    let source_definitions: Option<Vec<Definition>> = .None
+    let receiver_found: Option<Receiver> = .None
+    let source_text: Option<(str, Option<Stamp>)> = match q.buffer {
+        .Some(buffer) => if buffer.len() <= files.MAX_FILE_BYTES { .Some((buffer.clone(), Option<Stamp>.None)) } else { .None }
+        .None => if q.position.is_some() { read_source(q.root, q.source)? } else { .None }
+    }
+    if source_text is .Some((text, stamp)) {
+        cache.parses += 1
+        let .Some(tree) = parse(scan.parser, source_compiled, text, q.deadline) else { return truncated() }
+        let answer = try source_answer(mut cache, q, source_compiled, tree, text, stamp)
+        Ts.tree_delete(tree)
+        match answer? {
+            .Local(found) => return found
+            .Parsed(definitions, receiver) => {
+                source_definitions = .Some(definitions)
+                receiver_found = receiver
+            }
+            .Cut => return truncated()
+        }
+    }
+
+    let .Some((listed, grep_cut)) = grep_files(q.root, q.symbol)? else { return Answer {} }
+    let candidates_files: Vec<(str, files.Language, str)> = []
+    for path in listed {
+        if !is_plain_relative(path) { continue }
+        if source_definitions.is_some() && path == q.source { continue }
+        if grammar_for(registry, path) is .Some((language, grammar)) { candidates_files.push((path.clone(), language.clone(), grammar.clone())) }
+    }
+    candidates_files.sort_by { a, b => closer(closeness(q.source, source_language, a.0, a.1), closeness(q.source, source_language, b.0, b.1)) }
+
+    let owners: Vec<str> = match receiver_found {
+        .Some(r) => owners_of(r, source_definitions)
+        .None => []
+    }
+    let found: Vec<(Candidate, bool)> = []
+    let cut = if grep_cut { Cut.Budget } else { Cut.None }
+    if source_definitions is .Some(definitions) {
+        for c in candidates_of(q.source, definitions, q, .Syntactic, owners) { found.push(c.clone()) }
+    }
+    // Files are in closeness order, so once the source's own family has answered, a file of
+    // another family can only add noise.
+    let same_family = !found.is_empty()
+    for (path, language, grammar) in candidates_files {
+        if found.len() >= q.limit { cut = cut.max(.Limit); break }
+        if expired(q.deadline) || scan.visited >= MAX_FILES_VISITED { cut = .Budget; break }
+        scan.visited += 1
+        let family = language.family() == source_language.family()
+        if same_family && !family { break }
+        let .Some(index) = grammars.get(grammar) else { continue }
+        let definitions = match file_definitions(mut cache, mut scan, grammars.at(index), q, path)? {
+            .Found(d) => d
+            .Skipped => continue
+            .OverBudget => { cut = .Budget; continue }
+            .Stopped => { cut = .Budget; break }
+        }
+        let before = found.len()
+        for c in candidates_of(path, definitions, q, .Syntactic, owners) { found.push(c.clone()) }
+        same_family = same_family || (family && found.len() > before)
+    }
+    let kept = on_receiver(found, !owners.is_empty())
+    if kept.len() > q.limit {
+        kept.truncate(q.limit)
+        cut = cut.max(.Limit)
+    }
+    // The caller's limit is no budget: what it cut ranks below what it kept.
+    Answer { authoritative: !kept.is_empty() && cut != Cut.Budget, truncated: cut != Cut.None, candidates: kept }
+}
+
+priv enum SourceAnswer {
+    /// A binding in scope at the caret decided.
+    Local(Answer)
+    Parsed(Vec<Definition>, Option<Receiver>)
+    Cut
+}
+
+priv fn source_answer(mut cache: Cache, q: Lookup, c: Compiled, tree: Tree, text: str, stamp: Option<Stamp>) -> SourceAnswer needs { Ts } fails { files.FsError } {
+    let receiver_found: Option<Receiver> = .None
+    if q.position is .Some((line, column)) {
+        let caret = caret_byte(text, line, column)
+        if caret is .Some(at) {
+            if locals(c, tree, text, q.symbol, at, q.deadline) is .Some(local) {
+                let candidates: Vec<Candidate> = []
+                for (candidate, _) in candidates_of(q.source, local, q, .Local, []) { candidates.push(candidate.clone()) }
+                candidates.truncate(q.limit)
+                if !candidates.is_empty() { return .Local(Answer { authoritative: true, candidates }) }
+            }
+            receiver_found = receiver(tree, text, q.symbol, at, q.deadline)
+        }
+    }
+    let .Some(definitions) = definitions(c, tree, text, q.deadline) else { return .Cut }
+    if stamp is .Some(s) { cache.put(q.root, q.source, s, definitions) }
+    .Parsed(definitions, receiver_found)
+}
+
+priv fn file_definitions(mut cache: Cache, mut scan: Scan, c: Compiled, q: Lookup, path: str) -> FileDefinitions needs { Ts, std.sys.Fs } fails { files.FsError } {
+    let full = "${q.root}/$path"
+    let st = match (try std.sys.Fs.lstat(full)) {
+        .Ok(s) => s
+        .Err(e) => if e.kind is .NotFound { return .Skipped } else { fail files.FsError.Io(e) }
+    }
+    if !(st.kind is .File) || st.len > files.MAX_FILE_BYTES { return .Skipped }
+    let stamp = Stamp { len: st.len, modified: st.modified.ns }
+    if cache.get(q.root, path, stamp) is .Some(definitions) { return .Found(definitions) }
+    if scan.parsed_files >= MAX_FILES_PARSED || scan.parsed_bytes + st.len > MAX_BYTES_PARSED { return .OverBudget }
+    let .Some(text) = read_bounded(full)? else { return .Skipped }
+    scan.parsed_files += 1
+    scan.parsed_bytes += st.len
+    cache.parses += 1
+    let .Some(tree) = parse(scan.parser, c, text, q.deadline) else { return .Stopped }
+    let parsed = definitions(c, tree, text, q.deadline)
+    Ts.tree_delete(tree)
+    let .Some(definitions) = parsed else { return .Stopped }
+    cache.put(q.root, path, stamp, definitions)
+    .Found(definitions)
+}
+
+priv fn parent_dir(path: str) -> Option<str> {
+    let at = std.text.rfind(path, "/") catch { NotFound => return .None }
+    .Some(path[..at].clone())
+}
+
+/// Same file, then same language family, then the rest; within each, the same directory and then
+/// the most shared leading directories first.
+priv fn rank_bool(a: bool, b: bool) -> Ordering { if a == b { .Equal } else if a { .Greater } else { .Less } }
+
+priv fn closer(a: (bool, bool, bool, u64), b: (bool, bool, bool, u64)) -> Ordering {
+    let first = rank_bool(a.0, b.0)
+    if first != .Equal { return first }
+    let second = rank_bool(a.1, b.1)
+    if second != .Equal { return second }
+    let third = rank_bool(a.2, b.2)
+    if third != .Equal { return third }
+    a.3.cmp(b.3)
+}
+
+priv fn closeness(source: str, source_language: files.Language, path: str, language: files.Language) -> (bool, bool, bool, u64) {
+    let source_dir = parent_dir(source)
+    let dir = parent_dir(path)
+    let shared: u64 = match (source_dir, dir) {
+        (.Some(a), .Some(b)) => {
+            let xs = std.text.split(a, "/")
+            let ys = std.text.split(b, "/")
+            let n: u64 = 0
+            while n < xs.len() && n < ys.len() && xs[n] == ys[n] { n += 1 }
+            n
+        }
+        _ => 0
+    }
+    (path != source, language.family() != source_language.family(), dir != source_dir, std.u64.MAX - shared)
+}
+
+/// Each candidate, and whether it is declared in one of `owners`.
+priv fn candidates_of(path: str, definitions: Vec<Definition>, q: Lookup, confidence: Confidence, owners: Vec<str>) -> Vec<(Candidate, bool)> {
+    let out: Vec<(Candidate, bool)> = []
+    for d in definitions {
+        if d.name != q.symbol { continue }
+        let owned = match d.container { .Some(c) => owners.contains(c), .None => false }
+        out.push((Candidate { path: path.clone(), line: d.line, column: d.column, text: d.text.clone(), confidence }, owned))
+    }
+    out
+}
+
+/// The declarations a member access can mean: the receiver itself (a constant object, a class's
+/// statics) and the types the source file gives it, following one destructuring hop
+/// (`{ data }: Props` → `Props.data`'s type).
+priv fn owners_of(r: Receiver, source: Option<Vec<Definition>>) -> Vec<str> {
+    let owners: Vec<str> = [r.name.clone()]
+    for t in r.types { owners.push(t.clone()) }
+    for from in r.destructured_from {
+        let .Some(definitions) = source else { continue }
+        for d in definitions {
+            if d.name == r.name && d.container is .Some(c) && c == from && d.annotation is .Some(a) { owners.push(a.clone()) }
+        }
+    }
+    owners
+}
+
+/// Narrows a member access to the declarations on its receiver. When none is on it, the name's
+/// declarations are still offered, demoted to a guess: they belong to something else of that
+/// name, and must not be followed unasked.
+priv fn on_receiver(found: Vec<(Candidate, bool)>, member: bool) -> Vec<Candidate> {
+    let out: Vec<Candidate> = []
+    let any_owned = for (_, owned) in found { if owned { break true } } else { false }
+    for (candidate, owned) in found {
+        if !member { out.push(candidate.clone()); continue }
+        if any_owned {
+            if owned { out.push(candidate.clone()) }
+            continue
+        }
+        let guess = candidate.clone()
+        guess.confidence = .Heuristic
+        out.push(guess)
+    }
+    out
+}
+
+/// The source file's text, refusing a path that resolves outside `root`. The stamp is there only
+/// when `source` is no symlink, so it can key the cache.
+priv fn read_source(root: str, source: str) -> Option<(str, Option<Stamp>)> needs { std.sys.Fs } fails { files.FsError } {
+    let joined = "$root/$source"
+    let full = match (try std.sys.Fs.resolve(joined)) {
+        .Ok(p) => p
+        .Err(e) => if e.kind is .NotFound { return .None } else { fail files.FsError.Io(e) }
+    }
+    if full != root && !full.starts_with("$root/") { fail files.FsError.EscapesWorkspace(source.clone()) }
+    let st = match (try std.sys.Fs.stat(full)) {
+        .Ok(s) => s
+        .Err(e) => if e.kind is .NotFound { return .None } else { fail files.FsError.Io(e) }
+    }
+    if !(st.kind is .File) || st.len > files.MAX_FILE_BYTES { return .None }
+    let stamp: Option<Stamp> = if full == joined { .Some(Stamp { len: st.len, modified: st.modified.ns }) } else { .None }
+    let .Some(text) = read_bounded(full)? else { return .None }
+    .Some((text, stamp))
+}
+
+/// At most `files.MAX_FILE_BYTES`, whatever the file grew to since it was measured; `None` past
+/// that, when gone or not UTF-8.
+priv fn read_bounded(path: str) -> Option<str> needs { std.sys.Fs } fails { files.FsError } {
+    let fd = match (try std.sys.Fs.open(path, .ReadNonBlock)) {
+        .Ok(f) => f
+        .Err(e) => if e.kind is .NotFound { return .None } else { fail files.FsError.Io(e) }
+    }
+    let cap = files.MAX_FILE_BYTES + 1
+    let buf = std.bytes.Bytes.new()
+    let read = try {
+        while buf.len() < cap {
+            if std.sys.Fs.read_some_max(fd, mut buf, cap - buf.len())? == 0 { break }
+        }
+    }
+    let closed = try std.sys.Fs.close(move fd)
+    if read is .Err(e) { fail files.FsError.Io(e) }
+    if closed is .Err(e) { fail files.FsError.Io(e) }
+    if buf.len() > files.MAX_FILE_BYTES { return .None }
+    match (try std.text.from_utf8(std.bytes.Bytes.into_vec(move buf))) { .Ok(t) => .Some(t), .Err(_) => .None }
+}
+
+/// Paths under `root` that contain `symbol` as a word, and whether the list was cut. `None` when
+/// `root` is not inside a Git checkout.
+priv fn grep_files(root: str, symbol: str) -> Option<(Vec<str>, bool)> needs { std.sys.Process, std.sys.Env } fails { files.FsError } {
+    let args: Vec<str> = ["grep", "-l", "-z", "-I", "-w", "-F", "--no-color", "--untracked", "-e", symbol.clone(), "--", "."]
+    let (out, cut) = git.run_git_prefix(root, args.view_of(), MAX_GREP_BYTES) catch { e => fail files.FsError.Git(e) }
+    // `git grep` exits 1 when nothing matches, and a cut grep was killed, so neither status is a
+    // failure.
+    if !cut && !out.success() && out.status != 1 {
+        let stderr = out.stderr.clone()
+        if stderr.contains("not a git repository") { return .None }
+        fail files.FsError.Unavailable("git grep: ${stderr.trim()}")
+    }
+    let records = std.text.split(out.stdout, "\u{0}")
+    if cut && !records.is_empty() { records.truncate(records.len() - 1) }
+    let paths: Vec<str> = []
+    for r in records { if !r.is_empty() { paths.push(r.clone()) } }
+    .Some((paths, cut))
+}
+
+/// What `path` declares and refers to; `None` for a language without a compiled grammar, or a
+/// parse that failed.
+pub fn symbols(path: str, source: str) -> Option<Symbols> needs { Ts } {
+    let grammars = Grammars {}
+    let found = symbols_with(mut grammars, path, source)
+    grammars.close()
+    found
+}
+
+/// `symbols` with the grammars a whole-checkout build compiles once.
+pub fn symbols_with(mut grammars: Grammars, path: str, source: str) -> Option<Symbols> needs { Ts } {
+    let .Some((_, grammar)) = grammar_for(files.Registry.builtin(), path) else { return .None }
+    let .Some(index) = grammars.get(grammar) else { return .None }
+    let c = grammars.at(index)
+    let .Some(parser) = Ts.parser_new() else { return .None }
+    let tree = parse(parser, c, source, 0)
+    Ts.parser_delete(parser)
+    let .Some(t) = tree else { return .None }
+    let found = symbols_of(c, t, source)
+    Ts.tree_delete(t)
+    .Some(found)
+}

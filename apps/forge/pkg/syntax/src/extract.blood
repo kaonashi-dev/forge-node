@@ -1,0 +1,496 @@
+/// One parse, and what the tags and locals queries read off it.
+namespace syntax
+
+/// Longest declaring line a candidate carries, in bytes.
+pub const MAX_TEXT_BYTES: u64 = 512
+/// A generated file can declare far more than anyone navigates to; past this the rest of the file
+/// is not offered.
+pub const MAX_DEFINITIONS_PER_FILE: u64 = 16_384
+/// Captures read per match; the queries name a handful.
+priv const MAX_CAPTURES: u64 = 32
+
+/// One `@definition` capture, ready to become a candidate.
+pub struct Definition {
+    pub name: str
+    /// 1-based.
+    pub line: u32
+    /// 1-based UTF-16 column of the name.
+    pub column: u32
+    pub text: str
+    /// The nearest enclosing declaration's name: the interface, class, impl type or `const`
+    /// object a member belongs to.
+    pub container: Option<str> = .None
+    /// The type named in the declaration's own annotation (`amount: Money`).
+    pub annotation: Option<str> = .None
+}
+
+/// `None` when the grammar cannot be loaded or `deadline` stopped the parse.
+pub fn parse(parser: Parser, c: Compiled, text: str, deadline: u64) -> Option<Tree> needs { Ts } {
+    Ts.parse(parser, c.language, std.bytes.of_str(text).view_of(), deadline)
+}
+
+/// One match's captures as `(capture index, node)`.
+priv struct Captured {
+    priv nodes: [Node; 32] = [null_node(); 32]
+    priv indices: [u32; 32] = [0u32; 32]
+    priv len: u64 = 0
+}
+
+/// Every match of `q` under `root` whose predicates hold over `text`, its captures handed to
+/// `each`; false when `deadline` cut it.
+priv fn each_match(q: Query, root: Node, text: str, deadline: u64, each: (Captured) -> ()) -> bool needs { Ts } {
+    let .Some(m) = Ts.matches(q, root, deadline) else { return false }
+    let bytes = std.bytes.of_str(text)
+    let captured = Captured {}
+    loop {
+        let n = Ts.next_match(m, bytes.view_of(), mut captured.nodes, mut captured.indices)
+        if n < 0 { break }
+        captured.len = std.num.min(n.to_u64(), MAX_CAPTURES)
+        each(captured)
+    }
+    let cut = Ts.matches_expired(m)
+    Ts.matches_delete(m)
+    !cut
+}
+
+/// Every `@definition.*` with its `@name`, in source order; `None` when `deadline` cut the query.
+pub fn definitions(c: Compiled, tree: Tree, text: str, deadline: u64) -> Option<Vec<Definition>> needs { Ts } {
+    let found: Vec<Definition> = []
+    let seen: Set<(u64, u64)> = Set.new()
+    let finished = each_match(c.tags, Ts.root(tree), text, deadline) { m =>
+        let is_definition = false
+        for i in 0..m.len {
+            let index = m.indices[i].to_u64()
+            if index < c.definition.len() && c.definition[index] { is_definition = true }
+        }
+        if is_definition {
+            for i in 0..m.len {
+                if m.indices[i] != c.name || found.len() >= MAX_DEFINITIONS_PER_FILE { continue }
+                let node = m.nodes[i]
+                if seen.insert((node.start(), node.end())) { found.push(definition_at(text, node)) }
+            }
+        }
+    }
+    if !finished || expired(deadline) { return .None }
+    found.sort_by { a, b => if a.line != b.line { a.line.cmp(b.line) } else { a.column.cmp(b.column) } }
+    .Some(found)
+}
+
+/// The start and end of the line holding byte `at`.
+priv fn line_around(text: str, at: u64) -> (u64, u64) {
+    let start = at
+    while start > 0 && text.byte(start - 1) != '\n' { start -= 1 }
+    let end = at
+    while end < text.len() && text.byte(end) != '\n' { end += 1 }
+    (start, end)
+}
+
+pub fn definition_at(text: str, name: Node) -> Definition needs { Ts } {
+    let at = std.num.min(name.start(), text.len())
+    let (start, end) = line_around(text, at)
+    let line = text[start..end]
+    let annotation = match name.parent() {
+        .Some(parent) => match parent.field("type") { .Some(annotated) => type_name(text, annotated), .None => Option<str>.None }
+        .None => Option<str>.None
+    }
+    Definition {
+        name: name.text(text)
+        line: Ts.start_row(name) + 1
+        column: utf16_column(line, at - start)
+        text: clip(line.trim(), MAX_TEXT_BYTES)
+        container: container(text, name)
+        annotation
+    }
+}
+
+/// Where a declaration lives, by the field that names it: Rust's `impl` names its type, the rest
+/// their own name. An object literal's key counts, so `UI.errors.title` lives in `errors`.
+priv fn container_field(kind: str) -> Option<str> {
+    match kind {
+        "interface_declaration" | "type_alias_declaration" | "class_declaration" | "abstract_class_declaration" => .Some("name")
+        "enum_declaration" | "variable_declarator" | "struct_item" | "enum_item" | "trait_item" => .Some("name")
+        "class_definition" | "type_spec" => .Some("name")
+        "pair" => .Some("key")
+        "impl_item" => .Some("type")
+        _ => .None
+    }
+}
+
+/// Ancestors walked looking for a container; a member sits a few levels below.
+priv const MAX_CONTAINER_DEPTH: u64 = 12
+
+priv fn container(text: str, name: Node) -> Option<str> needs { Ts } {
+    let .Some(node) = name.parent() else { return .None }
+    for _ in 0..MAX_CONTAINER_DEPTH {
+        if container_field(node.kind()) is .Some(field) {
+            if node.field(field) is .Some(named) {
+                // A declaration is not its own container, and a destructuring pattern names nothing.
+                let kind = named.kind()
+                let names = kind.ends_with("identifier") || kind == "generic_type"
+                if !named.same(name) && names {
+                    return .Some(type_name(text, named) ?? named.text(text))
+                }
+            }
+        }
+        let .Some(up) = node.parent() else { return .None }
+        node = up
+    }
+    .None
+}
+
+/// The plain type a type annotation names: `Money` for `: Money`, `Box<Money>`'s `Box`. `None`
+/// for a union, a literal or an array.
+priv fn type_name(text: str, node: Node) -> Option<str> needs { Ts } {
+    let at = node
+    for _ in 0..4 {
+        match at.kind() {
+            "type_identifier" => return .Some(at.text(text))
+            "type_annotation" => {
+                let .Some(inner) = at.named_child(0) else { return .None }
+                at = inner
+            }
+            "generic_type" => {
+                let .Some(inner) = if at.field("name") is .Some(n) { Option<Node>.Some(n) } else { at.field("type") } else { return .None }
+                at = inner
+            }
+            _ => return .None
+        }
+    }
+    .None
+}
+
+/// What a member access at the caret is looked up on.
+pub struct Receiver {
+    /// `UI_STRINGS` in `UI_STRINGS.title`; `queue` in `this.queue.add`.
+    pub name: str
+    /// Types a binding of `name` in this file is annotated with.
+    pub types: Vec<str> = []
+    /// Object types `name` is destructured from (`{ data }: Props`), whose field `name` says the
+    /// type.
+    pub destructured_from: Vec<str> = []
+}
+
+/// `(object field, property field)` of a member access, across the grammars.
+priv fn member_fields(kind: str) -> Option<(str, str)> {
+    match kind {
+        "member_expression" => .Some(("object", "property"))
+        "field_expression" => .Some(("value", "field"))
+        "attribute" => .Some(("object", "attribute"))
+        "selector_expression" => .Some(("operand", "field"))
+        _ => .None
+    }
+}
+
+/// Receiver bindings searched past this many nodes are not searched.
+priv const MAX_RECEIVER_NODES: u64 = 200_000
+priv const MAX_RECEIVER_TYPES: u64 = 8
+
+/// The receiver of `symbol` at `caret` when the caret is on the property of a member access, with
+/// what this file says about its type.
+pub fn receiver(tree: Tree, text: str, symbol: str, caret: u64, deadline: u64) -> Option<Receiver> needs { Ts } {
+    let root = Ts.root(tree)
+    let property: Option<Node> = .None
+    for at in [caret, if caret > 0 { caret - 1 } else { 0 }] {
+        if at > std.u32.MAX.to_u64() { continue }
+        let node = Ts.named_descendant(root, at.to_u32(), at.to_u32())
+        if !Ts.is_null(node) && node.text(text) == symbol { property = .Some(node); break }
+    }
+    let .Some(property) = property else { return .None }
+    let .Some(access) = property.parent() else { return .None }
+    let .Some((object_field, property_field)) = member_fields(access.kind()) else { return .None }
+    let .Some(named_property) = access.field(property_field) else { return .None }
+    if !named_property.same(property) { return .None }
+    let .Some(object) = access.field(object_field) else { return .None }
+    let name_node = if Ts.named_child_count(object) == 0 { object } else {
+        // `this.queue.add` and `self.cache.get`: the field is the receiver.
+        let .Some((_, inner_property)) = member_fields(object.kind()) else { return .None }
+        let .Some(inner) = object.field(inner_property) else { return .None }
+        inner
+    }
+    let name = name_node.text(text)
+    if name == "this" || name == "self" || name == "super" { return .None }
+    let found = Receiver { name: name.clone() }
+    let .Some(walk) = Ts.walk(root) else { return .Some(found) }
+    let visited: u64 = 0
+    loop {
+        let node = Ts.walk_node(walk)
+        visited += 1
+        if visited > MAX_RECEIVER_NODES || (visited % 4096 == 0 && expired(deadline)) { break }
+        if Ts.child_count(node) == 0 && node.text(text) == name { annotate(text, node, mut found) }
+        if Ts.walk_first_child(walk) || Ts.walk_next_sibling(walk) { continue }
+        let more = loop {
+            if !Ts.walk_parent(walk) { break false }
+            if Ts.walk_next_sibling(walk) { break true }
+        }
+        if !more { break }
+    }
+    Ts.walk_delete(walk)
+    .Some(found)
+}
+
+priv fn push_type(mut list: Vec<str>, ty: Option<str>) {
+    let .Some(t) = ty else { return }
+    if list.len() < MAX_RECEIVER_TYPES && !list.contains(t) { list.push(t.clone()) }
+}
+
+/// Records the type a binding at `node` is annotated with, if it is one.
+priv fn annotate(text: str, node: Node, mut found: Receiver) needs { Ts } {
+    let .Some(parent) = node.parent() else { return }
+    let binds = for field in ["name", "pattern"] {
+        if parent.field(field) is .Some(n) && n.same(node) { break true }
+    } else { false }
+    if binds {
+        if parent.field("type") is .Some(annotated) { push_type(mut found.types, type_name(text, annotated)) }
+        return
+    }
+    if node.kind() == "shorthand_property_identifier_pattern" && parent.kind() == "object_pattern" {
+        if parent.parent() is .Some(outer) && outer.field("type") is .Some(annotated) {
+            push_type(mut found.destructured_from, type_name(text, annotated))
+        }
+    }
+}
+
+/// Byte offset of a 1-based line and UTF-16 column, clamped to that line.
+pub fn caret_byte(text: str, line: u32, utf16_column: u32) -> Option<u64> {
+    let start: u64 = 0
+    for _ in 1..line {
+        let next = std.text.find_from(text, "\n", start) catch { NotFound => return .None }
+        start = next + 1
+    }
+    if start > text.len() { return .None }
+    let end = std.text.find_from(text, "\n", start) catch { NotFound => text.len() }
+    .Some(start + byte_for_utf16(text[start..end], utf16_column))
+}
+
+priv struct Binding {
+    priv node: Node
+    priv hoisted: bool
+}
+
+priv struct Scope {
+    priv node: Node
+    priv isolated: bool
+}
+
+/// Where `symbol` at `caret` is bound in this file, if the caret is on a plain name and some
+/// binding of it is in scope there.
+///
+/// The innermost scope with a visible binding wins. In it, the latest ordinary binding before the
+/// caret shadows the rest; failing one, every hoisted binding is offered.
+pub fn locals(c: Compiled, tree: Tree, text: str, symbol: str, caret: u64, deadline: u64) -> Option<Vec<Definition>> needs { Ts } {
+    let .Some(query) = c.locals else { return .None }
+    let scopes: Vec<Scope> = []
+    let declarations: Vec<Node> = []
+    let bindings: Vec<Binding> = []
+    let on_name = false
+    let on_member = false
+    let finished = each_match(query, Ts.root(tree), text, deadline) { m =>
+        for i in 0..m.len {
+            let node = m.nodes[i]
+            let index = m.indices[i].to_u64()
+            let role = if index < c.roles.len() { c.roles[index] } else { LocalRole.Other }
+            match role {
+                .Scope => scopes.push(Scope { node, isolated: false })
+                .IsolatedScope => scopes.push(Scope { node, isolated: true })
+                .Declaration => declarations.push(node)
+                .Other => {}
+                _ => {
+                    if node.text(text) != symbol { continue }
+                    let at_caret = node.start() <= caret && caret <= node.end()
+                    match role {
+                        .Member => on_member = on_member || at_caret
+                        .Reference => on_name = on_name || at_caret
+                        _ => {
+                            on_name = on_name || at_caret
+                            let hoisted = role == LocalRole.HoistedDefinition
+                            let known = for j in 0..bindings.len() {
+                                if bindings[j].node.same(node) {
+                                    bindings[j].hoisted = bindings[j].hoisted || hoisted
+                                    break true
+                                }
+                            } else { false }
+                            if !known { bindings.push(Binding { node, hoisted }) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !finished || expired(deadline) || !on_name || on_member || bindings.is_empty() { return .None }
+
+    let root = Ts.root(tree)
+    let caret_scope = innermost(scopes, caret, caret, .None)
+    let best_width: u64 = std.u64.MAX
+    let group: Vec<Binding> = []
+    let best_from: Option<u64> = .None
+    for binding in bindings {
+        let node = binding.node
+        let scope = innermost(scopes, node.start(), node.end(), .Some(node))
+        let (range_start, range_end, isolated) = match scope {
+            .Some(s) => (s.node.start(), s.node.end(), s.isolated)
+            .None => (root.start(), root.end(), false)
+        }
+        if caret < range_start || caret > range_end { continue }
+        if isolated {
+            let same = match (caret_scope, scope) {
+                (.Some(a), .Some(b)) => a.node.same(b.node)
+                (.None, .None) => true
+                _ => false
+            }
+            if !same { continue }
+        }
+        let on_itself = node.start() <= caret && caret <= node.end()
+        let visible_from: Option<u64> = if binding.hoisted || on_itself { .None } else {
+            let from = std.u64.MAX
+            for d in declarations {
+                if d.start() <= node.start() && node.end() <= d.end() && d.end() < from { from = d.end() }
+            }
+            if from == std.u64.MAX { from = node.start() }
+            if from > caret { continue }
+            .Some(from)
+        }
+        let width = range_end - range_start
+        if group.is_empty() || width < best_width {
+            best_width = width
+            group = [binding]
+            best_from = visible_from
+            continue
+        }
+        if width != best_width { continue }
+        match (visible_from, best_from) {
+            (.Some(from), .Some(current)) => if from > current { group = [binding]; best_from = .Some(from) }
+            (.Some(from), .None) => { group = [binding]; best_from = .Some(from) }
+            (.None, .Some(_)) => {}
+            (.None, .None) => group.push(binding.clone())
+        }
+    }
+    if group.is_empty() { return .None }
+    let found: Vec<Definition> = []
+    for b in group { found.push(definition_at(text, b.node)) }
+    found.sort_by { a, b => if a.line != b.line { a.line.cmp(b.line) } else { a.column.cmp(b.column) } }
+    .Some(found)
+}
+
+/// The smallest scope around `start..end`, skipping a scope whose own `name` is that range: a
+/// function's name is bound outside the function.
+priv fn innermost(scopes: Vec<Scope>, start: u64, end: u64, named: Option<Node>) -> Option<Scope> needs { Ts } {
+    let best: Option<Scope> = .None
+    let best_width: u64 = std.u64.MAX
+    for s in scopes {
+        if s.node.start() > start || end > s.node.end() { continue }
+        if named is .Some(n) && s.node.field("name") is .Some(own) && own.same(n) { continue }
+        let width = s.node.end() - s.node.start()
+        if best.is_none() || width < best_width {
+            best_width = width
+            best = .Some(s)
+        }
+    }
+    best
+}
+
+/// Signature lines are cut here, in bytes.
+priv const MAX_SIGNATURE_BYTES: u64 = 200
+/// A generated file can call far more than any graph needs.
+priv const MAX_REFERENCES_PER_FILE: u64 = 65_536
+
+/// What one file declares and refers to, for a whole-project graph.
+pub struct Symbols {
+    pub definitions: Vec<Symbol> = []
+    pub calls: Vec<Reference> = []
+    /// The import's path as written: `crate::store::Store`, `./store`, `os.path`.
+    pub imports: Vec<str> = []
+    /// `(child, parent)`: an `impl Trait for T`, `extends`, `implements` or base class.
+    pub inherits: Vec<(str, str)> = []
+}
+
+pub struct Symbol {
+    /// The tags capture's kind: `function`, `method`, `class`, `constant`, …
+    pub kind: str
+    pub name: str
+    /// Byte range of the whole declaration.
+    pub span: (u64, u64)
+    /// Its first line, at most 200 bytes.
+    pub signature: str
+}
+
+pub struct Reference {
+    pub name: str
+    /// Byte range of the called name.
+    pub span: (u64, u64)
+}
+
+/// Definitions and the references the tags query captures, in source order.
+pub fn symbols_of(c: Compiled, tree: Tree, text: str) -> Symbols needs { Ts } {
+    let found = Symbols {}
+    let seen: Set<(u64, u64)> = Set.new()
+    let _ = each_match(c.tags, Ts.root(tree), text, 0) { m =>
+        let name: Option<Node> = .None
+        let parent: Option<Node> = .None
+        let role: Option<(str, Node)> = .None
+        for i in 0..m.len {
+            let index = m.indices[i]
+            if index == c.name && name.is_none() { name = .Some(m.nodes[i]) }
+            if c.parent is .Some(p) && index == p && parent.is_none() { parent = .Some(m.nodes[i]) }
+            if role.is_none() && index.to_u64() < c.names.len() {
+                let label = c.names[index.to_u64()].clone()
+                if label.starts_with("definition.") || label.starts_with("reference.") { role = .Some((label, m.nodes[i])) }
+            }
+        }
+        let .Some((label, outer)) = role else { return }
+        let .Some(name) = name else { return }
+        if label.starts_with("definition.") {
+            if found.definitions.len() < MAX_DEFINITIONS_PER_FILE && seen.insert((name.start(), name.end())) {
+                let whole = outer.text(text)
+                let first = std.text.find(whole, "\n") catch { NotFound => whole.len() }
+                found.definitions.push(Symbol {
+                    kind: label["definition.".len()..].clone()
+                    name: name.text(text)
+                    span: (outer.start(), outer.end())
+                    signature: clip(whole[..first].clone().trim(), MAX_SIGNATURE_BYTES)
+                })
+            }
+            return
+        }
+        if found.calls.len() + found.imports.len() + found.inherits.len() >= MAX_REFERENCES_PER_FILE { return }
+        match label {
+            "reference.call" => found.calls.push(Reference { name: name.text(text), span: (name.start(), name.end()) })
+            "reference.import" => found.imports.push(name.text(text))
+            "reference.implementation" => if parent is .Some(p) { found.inherits.push((name.text(text), p.text(text))) }
+            _ => {}
+        }
+    }
+    found.definitions.sort_by { a, b => a.span.0.cmp(b.span.0) }
+    found
+}
+
+pub fn clip(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    text[..text.floor_char_boundary(max)].clone()
+}
+
+/// 1-based UTF-16 column of the byte at `byte` in `line`.
+pub fn utf16_column(line: str, byte: u64) -> u32 {
+    let units: u64 = 0
+    let at: u64 = 0
+    while at < line.len() && at < byte {
+        let c = std.text.decode_char(line, at)
+        units += if c.c >= 0x10000 { 2 } else { 1 }
+        at += c.len
+    }
+    if units >= std.u32.MAX.to_u64() { std.u32.MAX } else { (units + 1).to_u32() }
+}
+
+/// Byte offset in `line` of a 1-based UTF-16 column, clamped to the line.
+pub fn byte_for_utf16(line: str, column: u32) -> u64 {
+    let remaining: u64 = if column == 0 { 0 } else { (column - 1).to_u64() }
+    let at: u64 = 0
+    while at < line.len() {
+        if remaining == 0 { return at }
+        let c = std.text.decode_char(line, at)
+        let width: u64 = if c.c >= 0x10000 { 2 } else { 1 }
+        if remaining < width { return at }
+        remaining -= width
+        at += c.len
+    }
+    line.len()
+}

@@ -1,0 +1,105 @@
+/// The tree-sitter C runtime and the grammars `scripts/generate.ts` vendors, as the Rust
+/// `syntax-index` crate links them. Handles are raw pointers the caller deletes.
+namespace syntax
+
+@repr(transparent) @derive(Copy) pub struct Language { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Parser { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Tree { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Query { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Matches { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Walk { priv raw: u64 }
+
+/// `TSNode`, passed by value.
+@repr(C) @derive(Copy)
+pub struct Node {
+    priv c0: u32
+    priv c1: u32
+    priv c2: u32
+    priv c3: u32
+    priv id: u64
+    priv tree: u64
+}
+
+pub shareable extern service Ts {
+    fn rust() -> Language = "tree_sitter_rust";
+    fn typescript() -> Language = "tree_sitter_typescript";
+    fn tsx() -> Language = "tree_sitter_tsx";
+    fn javascript() -> Language = "tree_sitter_javascript";
+    fn python() -> Language = "tree_sitter_python";
+    fn go() -> Language = "tree_sitter_go";
+    fn parser_new() -> Option<Parser> = "ts_parser_new";
+    fn parser_delete(p: Parser) = "ts_parser_delete";
+    fn parse(p: Parser, language: Language, text: [u8], deadline: u64) -> Option<Tree> = "forge_ts_parse";
+    fn tree_delete(t: Tree) = "ts_tree_delete";
+    fn root(t: Tree) -> Node = "ts_tree_root_node";
+    fn query_new(language: Language, text: [u8]) -> Option<Query> = "forge_ts_query_new";
+    fn query_delete(q: Query) = "ts_query_delete";
+    fn capture_count(q: Query) -> u32 = "ts_query_capture_count";
+    fn capture_name(q: Query, index: u32, mut out: [u8]) -> u64 = "forge_ts_capture_name";
+    fn matches(q: Query, move node: Node, deadline: u64) -> Option<Matches> = "forge_ts_matches";
+    fn next_match(m: Matches, text: [u8], mut nodes: [Node], mut indices: [u32]) -> i64 = "forge_ts_next_match";
+    fn matches_expired(m: Matches) -> bool = "forge_ts_matches_expired";
+    fn matches_delete(m: Matches) = "forge_ts_matches_delete";
+    fn kind(move n: Node, mut out: [u8]) -> u64 = "forge_ts_node_type";
+    fn field(move n: Node, name: [u8]) -> Node = "forge_ts_child_by_field";
+    fn is_null(move n: Node) -> bool = "ts_node_is_null";
+    fn parent(move n: Node) -> Node = "ts_node_parent";
+    fn start_byte(move n: Node) -> u32 = "ts_node_start_byte";
+    fn end_byte(move n: Node) -> u32 = "ts_node_end_byte";
+    fn start_row(move n: Node) -> u32 = "forge_ts_start_row";
+    fn child_count(move n: Node) -> u32 = "ts_node_child_count";
+    fn named_child_count(move n: Node) -> u32 = "ts_node_named_child_count";
+    fn named_child(move n: Node, index: u32) -> Node = "ts_node_named_child";
+    fn named_descendant(move n: Node, start: u32, end: u32) -> Node = "ts_node_named_descendant_for_byte_range";
+    fn walk(move n: Node) -> Option<Walk> = "forge_ts_walk";
+    fn walk_node(w: Walk) -> Node = "forge_ts_walk_node";
+    fn walk_first_child(w: Walk) -> bool = "ts_tree_cursor_goto_first_child";
+    fn walk_next_sibling(w: Walk) -> bool = "ts_tree_cursor_goto_next_sibling";
+    fn walk_parent(w: Walk) -> bool = "ts_tree_cursor_goto_parent";
+    fn walk_delete(w: Walk) = "forge_ts_walk_delete";
+    fn now() -> u64 = "forge_ts_now";
+}
+
+pub fn null_node() -> Node { Node { c0: 0, c1: 0, c2: 0, c3: 0, id: 0, tree: 0 } }
+
+/// Two handles on the same node of the same tree.
+pub fn Node.same(a: Node, b: Node) -> bool { a.id == b.id && a.tree == b.tree }
+
+pub fn Node.ident(n: Node) -> u64 { n.id }
+
+pub fn Node.start(n: Node) -> u64 needs { Ts } { Ts.start_byte(n).to_u64() }
+
+pub fn Node.end(n: Node) -> u64 needs { Ts } { Ts.end_byte(n).to_u64() }
+
+pub fn Node.kind(n: Node) -> str needs { Ts } {
+    let buf: [u8; 96] = [0u8; 96]
+    let len = Ts.kind(n, mut buf)
+    std.text.from_utf8_lossy(buf[..len])
+}
+
+pub fn Node.field(n: Node, name: str) -> Option<Node> needs { Ts } {
+    let found = Ts.field(n, std.bytes.of_str(name).view_of())
+    if Ts.is_null(found) { .None } else { .Some(found) }
+}
+
+pub fn Node.parent(n: Node) -> Option<Node> needs { Ts } {
+    let up = Ts.parent(n)
+    if Ts.is_null(up) { .None } else { .Some(up) }
+}
+
+pub fn Node.named_child(n: Node, index: u32) -> Option<Node> needs { Ts } {
+    let child = Ts.named_child(n, index)
+    if Ts.is_null(child) { .None } else { .Some(child) }
+}
+
+/// The text under `n`, empty when its range is not on character boundaries of `text`.
+pub fn Node.text(n: Node, text: str) -> str needs { Ts } {
+    let start = n.start()
+    let end = n.end()
+    if end > text.len() || start > end || !text.is_char_boundary(start) || !text.is_char_boundary(end) { return "" }
+    text[start..end].clone()
+}
+
+pub fn deadline_after_ms(ms: u64) -> u64 needs { Ts } { Ts.now() + ms * 1_000_000 }
+
+pub fn expired(deadline: u64) -> bool needs { Ts } { deadline != 0 && Ts.now() >= deadline }
