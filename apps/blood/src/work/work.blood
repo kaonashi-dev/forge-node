@@ -179,7 +179,7 @@ pub fn App.work_update(mut s: App, move msg: WorkMsg, mut c: ui.Cmds<Msg>) {
             s.rebuild_history()
         }
         .OpenRun(ix) => s.open_run(ix)
-        .ResumeRun(ix) => s.resume_run(ix)
+        .ResumeRun(ix) => s.resume_run(ix, mut c)
         .AskDelete(ix) => if ix < s.work.runs.len() {
             let run = s.work.runs[ix]
             s.work.delete_error = ""
@@ -308,7 +308,12 @@ pub fn resume_blocked(st: Store, x: External) -> str {
     let own = st.profile_ix(x.profile)
     if !x.profile.is_none() && own is .None { return "The profile that recorded this run no longer exists" }
     if own is .Some(ix) && st.profiles[ix].executable is .Some(_) { return "" }
-    if st.providers.any({ p => p.id == x.provider && p.installed }) { "" } else { "${x.provider} is not installed" }
+    if st.provider_ix(x.provider) is .Some(i) {
+        let p = st.providers[i]
+        if p.installed || p.missing.is_empty() { return "" }
+        return "${p.name}: ${p.missing}"
+    }
+    "${x.provider} is not installed"
 }
 
 /// The recorded checkout while it exists, else the active one, so a run outside a tracked worktree
@@ -324,12 +329,20 @@ priv fn App.resume_place(s: App, x: External) -> Id {
     first
 }
 
-priv fn App.resume_run(mut s: App, ix: u64) {
+priv fn App.resume_run(mut s: App, ix: u64, mut c: ui.Cmds<Msg>) {
     if ix >= s.work.runs.len() { return }
     let x = s.work.runs[ix].base
-    if resume_blocked(s.store, x).len() > 0 { return }
+    let reason = resume_blocked(s.store, x)
+    if !reason.is_empty() {
+        let rescan = s.store.provider_ix(x.provider) is .Some(_) && (x.profile.is_none() || s.store.profile_ix(x.profile) is .Some(_))
+        if rescan && s.link == .Up {
+            s.agents_update(.Rescan, mut c)
+            s.notify("$reason. Checking agents again…", true)
+        } else { s.notify(reason, true) }
+        return
+    }
     let workspace = s.resume_place(x)
-    if workspace.is_none() { return }
+    if workspace.is_none() { s.notify("Select a checkout to resume this session", true); return }
     let req = Req.ResumeAgent { workspace, provider: x.provider.clone(), profile: x.profile, session: x.id.clone() }
     s.send_once(move req)
 }

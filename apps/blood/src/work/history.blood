@@ -88,7 +88,8 @@ priv fn App.run_card(s: App, mut v: ui.View<Msg>, i: u64) {
                 v.row("preview", line) { mut v => v.text("t", elide(mut v, x.preview, small, room), v.style(ui.Style { font: small, color: .Some(t.muted) })) }
             }
             v.row("do", ui.Box { h: .Fixed(CARD_BUTTONS_H), gap: SPACE_2 }) { mut v =>
-                work_button(mut v, "resume", "Resume", .Outline, resume_blocked(s.store, x).len() == 0, t, .ResumeRun(ix))
+                let ready = resume_blocked(s.store, x).is_empty()
+                work_button(mut v, "resume", if ready { "Resume" } else { "Check agent" }, .Outline, true, t, .ResumeRun(ix))
                 work_button(mut v, "delete", "Delete…", .GhostMuted, true, t, .AskDelete(ix))
             }
         }
