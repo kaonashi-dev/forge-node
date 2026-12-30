@@ -216,6 +216,7 @@ case "$cmd" in
       esac
     )
     if [ "${2:-check}" = conformance ]; then
+      FORGECTL_BIN="$forge_out/forgectl" cargo test -p forge-ctl --test mcp_input
       "$0" daemon conformance --bin "$forge_out/forge-daemon"
     fi
     ;;

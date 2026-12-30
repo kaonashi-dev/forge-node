@@ -3967,11 +3967,13 @@ fn a_cancelled_deep_run_starts_no_further_target() {
         .exists());
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Fixer {
     Exits,
     /// Stays open, as a fixer stopped on a permission prompt does.
     Waits,
+    /// Works until the file is gone, then exits.
+    Holds(std::path::PathBuf),
 }
 
 /// One fake `claude`: as a reviewer (`--add-dir`) it reports one finding until
@@ -4014,8 +4016,12 @@ fn install_fix_loop_with(
         None => "exec /bin/cat".to_owned(),
     };
     let fixer_tail = match fixer {
-        Fixer::Exits => "exit 0",
-        Fixer::Waits => "exec /bin/cat",
+        Fixer::Exits => "exit 0".to_owned(),
+        Fixer::Waits => "exec /bin/cat".to_owned(),
+        Fixer::Holds(file) => format!(
+            "while [ -e {} ]; do /bin/sleep 0.1; done; exit 0",
+            common::sh_quote(&file.to_string_lossy())
+        ),
     };
     let marker = harness.root().join("fixed-by-agent");
     let script = format!(
@@ -4343,6 +4349,132 @@ fn a_fixer_waiting_for_an_answer_stops_the_loop_and_stays_open() {
     let left = fixer(&client).expect("the fixer is left for the person");
     assert_eq!(left.id, session.id);
     assert!(!left.state.is_terminal(), "{:?}", left.state);
+}
+
+/// A `git` first on the daemon's `PATH` whose next `rev-parse --verify HEAD` after `arm` appears
+/// touches `slowed`, takes three seconds, then touches `resumed`. Every other call is the real git.
+fn install_slow_head(harness: &common::Harness, arm: &Path, slowed: &Path, resumed: &Path) {
+    let real = Command::new("/bin/sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .expect("find git");
+    let real = String::from_utf8_lossy(&real.stdout).trim().to_owned();
+    assert!(!real.is_empty(), "git is on the test's PATH");
+    let quote = |path: &Path| common::sh_quote(&path.to_string_lossy());
+    let script = format!(
+        "#!/bin/sh\n\
+         case \" $* \" in\n\
+         *' rev-parse --verify HEAD '*)\n\
+         if /bin/rm {arm} 2>/dev/null; then /usr/bin/touch {slowed}; /bin/sleep 3; /usr/bin/touch {resumed}; fi ;;\n\
+         esac\n\
+         exec {real} \"$@\"\n",
+        arm = quote(arm),
+        slowed = quote(slowed),
+        resumed = quote(resumed),
+        real = common::sh_quote(&real),
+    );
+    common::write_executable(&harness.daemon_path(), "git", &script);
+}
+
+#[test]
+fn a_loop_started_while_a_cancelled_loops_review_is_prepared_keeps_its_own_fixer() {
+    if common::skip_in_process("only a daemon process can be given a slow git") {
+        return;
+    }
+    let harness = common::Harness::new();
+    let hold = harness.root().join("hold-fixer");
+    install_fix_loop_with(
+        &harness,
+        &answer(&[finding(2, "P1", "logic", "price + qty")]),
+        Some(&answer(&[])),
+        Fixer::Holds(hold.clone()),
+    );
+    let arm = harness.root().join("slow-head");
+    let slowed = harness.root().join("head-slowed");
+    let resumed = harness.root().join("head-resumed");
+    install_slow_head(&harness, &arm, &slowed, &resumed);
+    let repo = seeded_repo();
+    let daemon = boot(&harness);
+    let client = daemon.connect("scenario-review");
+    let events = client.events();
+    let workspace = workspace_at(&client, repo.path());
+    let first = start(&client, workspace, None).expect("StartReview");
+    let done = wait_run(&events, first, |run| run.status.is_finished());
+    assert_eq!(done.status, ReviewStatus::Completed, "{:?}", done.error);
+
+    std::fs::write(&hold, "").expect("hold the fixer");
+    start_fix_loop(&client, first);
+    let mut cancelled_fixer = None;
+    assert!(common::poll_until(common::DEADLINE, || {
+        cancelled_fixer = fixer(&client).map(|session| session.id);
+        cancelled_fixer.is_some()
+    }));
+    // Armed only now: launching the fixer resolved HEAD too, and only the review after it
+    // may be slow.
+    std::fs::write(&arm, "").expect("arm the slow git");
+    std::fs::remove_file(&hold).expect("release the fixer");
+    assert!(
+        common::poll_until(common::DEADLINE, || slowed.exists()),
+        "the loop prepares its next review"
+    );
+    client
+        .request(Request::CancelFixLoop {
+            workspace_id: workspace,
+        })
+        .expect("CancelFixLoop");
+    assert_eq!(
+        fix_loop_end(&events, workspace).2.as_deref(),
+        Some("cancelled")
+    );
+
+    std::fs::write(&hold, "").expect("hold the next fixer");
+    // A daemon may keep the cancelled loop's slot until that loop has wound down.
+    let deadline = std::time::Instant::now() + common::DEADLINE;
+    loop {
+        match client.request(Request::StartFixLoop {
+            review_id: first,
+            max_iterations: Some(3),
+            provider: None,
+            profile_id: None,
+        }) {
+            Ok(Response::FixLoopStarted { .. }) => break,
+            Err(client::ClientError::Protocol(error))
+                if error.code == ErrorCode::Conflict && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            other => panic!("StartFixLoop: {other:?}"),
+        }
+    }
+    let mut own_fixer = None;
+    assert!(common::poll_until(common::DEADLINE, || {
+        own_fixer = fixer(&client)
+            .map(|session| session.id)
+            .filter(|id| Some(*id) != cancelled_fixer);
+        own_fixer.is_some()
+    }));
+    let own_fixer = own_fixer.expect("the new loop's fixer");
+    assert!(
+        common::poll_until(common::DEADLINE, || resumed.exists()),
+        "the cancelled loop's review finishes preparing while the new loop's fixer works"
+    );
+    // Joined to the new loop, that review would run clean and end the loop around a fixer
+    // still at work.
+    let early = common::wait_for(
+        &events,
+        Duration::from_secs(5),
+        |event| matches!(event, DaemonEvent::FixLoopUpdated { workspace_id, .. } if *workspace_id == workspace),
+    );
+    assert!(
+        early.is_none(),
+        "the new loop waits for its own fixer: {early:?}"
+    );
+    let working = common::session(&client, own_fixer).expect("the fixer's session");
+    assert!(!working.state.is_terminal(), "{:?}", working.state);
+
+    std::fs::remove_file(&hold).expect("release the fixer");
+    assert_eq!(fix_loop_end(&events, workspace), (1, 0, None));
+    assert!(fixer(&client).is_none(), "the fixer was closed");
 }
 
 #[test]

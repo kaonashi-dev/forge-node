@@ -127,11 +127,15 @@ executable = "/path/to/forge-node/apps/editor/target/forge-editor"
   conformance [--bin PATH]`), `crates/daemon/tests` spawn that binary with
   `FORGE_SOCKET`, `FORGE_HOME`, `HOME` and a `config.toml` written from the
   test's `Config` instead of starting a daemon in process. A test that reaches
-  into the daemon core prints `conformance-skip[internal]` and returns;
+  into the daemon core prints `conformance-skip[internal]` and returns, and one
+  that needs a daemon process of its own, such as a `git` on its `PATH`
+  (`Harness::daemon_path`), prints `conformance-skip[in-process]` in process;
   `--no-syntax` (`FORGE_DAEMON_NO_SYNTAX=1`) makes the syntax tests expect a
   refusal (`conformance-refusal[syntax]`) or skip (`conformance-skip[syntax]`).
   `scripts/dev forge conformance` exercises definitions, the graph cache,
-  review packs and cross-repository signatures without `--no-syntax`.
+  review packs and cross-repository signatures without `--no-syntax`, then
+  runs `cargo test -p forge-ctl --test mcp_input` against its `forgectl` through
+  `FORGECTL_BIN`.
   The feature, not the variable, switches the mode, because the GUI exports
   `FORGE_DAEMON_BIN` into the sessions it starts.
 

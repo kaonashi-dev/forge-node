@@ -39,7 +39,9 @@ pub mod external;
     unused_imports,
     reason = "each test binary uses a different subset of the harness"
 )]
-pub use external::{no_syntax, note_syntax_refusal, skip_against_binary, skip_without_syntax};
+pub use external::{
+    no_syntax, note_syntax_refusal, skip_against_binary, skip_in_process, skip_without_syntax,
+};
 
 /// Upper bound for anything that waits on a real process, PTY or git command.
 pub const DEADLINE: Duration = Duration::from_secs(30);
@@ -99,6 +101,15 @@ impl Harness {
     #[must_use]
     pub fn bin(&self) -> &Path {
         &self.bin
+    }
+
+    /// Created on first use and put first on a daemon binary's own `PATH`, not its login
+    /// shell's: what the daemon itself runs, such as `git`, is found here first.
+    #[must_use]
+    pub fn daemon_path(&self) -> PathBuf {
+        let dir = self.tmp.path().join(external::DAEMON_PATH_DIR);
+        fs::create_dir_all(&dir).expect("create the daemon PATH directory");
+        dir
     }
 
     /// The harness' temp root, for scratch files a test needs outside `PATH`.
