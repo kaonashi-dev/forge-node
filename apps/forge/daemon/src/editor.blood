@@ -975,6 +975,7 @@ pub fn rename_with_editors(root: str, from: str, to: str, editors: [(proto.Id, s
 /// A confirmed move retargets each editor it carried: the buffer and its history stay, only the
 /// save destination and the display path change.
 pub fn Core.on_editor_renamed(mut core: Core, reply: Reply, workspace_id: proto.Id, from: str, to: str, move result: Result<Vec<(proto.Id, str)>, proto.ProtocolError>) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    core.file_index.invalidate(workspace_id)
     match move result {
         .Ok(targets) => {
             for pair in targets {
@@ -1014,14 +1015,16 @@ pub fn Core.on_editor_renamed(mut core: Core, reply: Reply, workspace_id: proto.
 
 pub fn Core.on_lane_answered(mut core: Core, reply: Reply, move body: Result<proto.Response, proto.ProtocolError>, workspace_id: proto.Id, move changed: Vec<str>) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
     for path in changed { core.invalidate_editor_files(workspace_id, path) }
-    core.on_answered(reply, move body, workspace_id, move changed)
+    core.on_answered(reply, move body, workspace_id, move changed, true)
     core.lane_next()
 }
 
 // ---- Keeping the buffer in step with the disk
 
 /// Every editor in `workspace_id` whose file is `path` or under it; an empty `path` is all of them.
+/// The workspace's listing goes too: whatever changed `path` may have added or removed a file.
 pub fn Core.invalidate_editor_files(mut core: Core, workspace_id: proto.Id, path: str) needs { pty.PtySys, std.os.Libc } {
+    core.file_index.invalidate(workspace_id)
     let hit: Vec<proto.Id> = []
     for s in core.sessions.values_view() {
         if s.workspace_id != workspace_id || !core.editors.contains(s.id) { continue }

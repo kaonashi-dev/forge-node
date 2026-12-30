@@ -327,7 +327,11 @@ pub fn Core.finish(mut core: Core, move done: Done) needs { std.sys.Host, std.os
         .ProjectRefreshed { reply, project_id, git_root, statuses } => core.on_project_refreshed(reply, project_id, git_root, move statuses)
         .StatusRead { reply, workspace_id, status } => core.on_status_read(reply, workspace_id, status)
         .Killed { reply, then, failed } => core.on_killed(reply, then, failed)
-        .Answered { reply, body, workspace_id, changed } => core.on_answered(reply, move body, workspace_id, move changed)
+        .Answered { reply, body, workspace_id, changed, touched } => core.on_answered(reply, move body, workspace_id, move changed, touched)
+        .Listed { reply, body, workspace_id, root, generation, tree } => {
+            if move tree is .Some(t) { core.file_index.put(workspace_id, generation, root, move t) }
+            core.respond(reply, move body, true)
+        }
         .Git(done) => core.finish_git(move done)
         .Worktree(d) => core.on_worktree_done(move d)
         .EditorOpened { reply, workspace_id, opened, line, read_only, autosave, reveal } => core.on_editor_opened(reply, workspace_id, move opened, line, read_only, autosave, move reveal)

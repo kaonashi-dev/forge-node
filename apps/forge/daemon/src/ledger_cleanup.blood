@@ -84,6 +84,7 @@ priv fn Core.remove_ledger_workspace(mut core: Core, id: proto.Id) needs { std.s
     let _ = core.db.delete_workspace(id.text()) catch { e => fail db_err(e) }
     let _ = core.workspaces.remove(id)
     let _ = core.status_checks.remove(id)
+    core.file_index.forget(id)
     core.forget_run_workspace(id)
     core.broadcast(.WorkspaceRemoved { workspace_id: id })
     core.db.upsert_ignore(.{ project_id: ws.project_id, path: ws.path, scope: .Exact, created_at: proto.Timestamp.now() }) catch { e => fail db_err(e) }

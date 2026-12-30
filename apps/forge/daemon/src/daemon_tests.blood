@@ -172,3 +172,24 @@ test "request names match the protocol" {
     assert not_available("CreateWorktree").message == "CreateWorktree is not available in this build yet"
     assert request_name(proto.Request.QueryGraph { workspace_id: proto.Id.none(), query: .Callers("main") }) == "QueryGraph"
 }
+
+// The second walk began before the invalidation, so its listing describes a disk that has since
+// moved and must not be kept; a later walk is.
+test "the file index keeps only a listing no invalidation overtook" {
+    let ws = proto.Id { hi: 1, lo: 2 }
+    let tree = files.FileTree { entries: [], truncated: true }
+    let index = FileIndex {}
+    let first = index.begin(ws)
+    index.invalidate(ws)
+    index.put(ws, first, "/r", tree.clone())
+    assert index.get(ws, "/r").is_none()
+    let second = index.begin(ws)
+    index.put(ws, second, "/r", tree.clone())
+    assert index.get(ws, "/r") == .Some(tree.clone())
+    assert index.get(ws, "/elsewhere").is_none()
+    index.forget(ws)
+    index.put(ws, second, "/r", tree.clone())
+    assert index.get(ws, "/r").is_none()
+    let third = index.begin(ws)
+    assert third != second
+}

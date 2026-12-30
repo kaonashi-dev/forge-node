@@ -119,6 +119,7 @@ pub linear struct Core {
     /// Workspaces whose rows are being removed; session creation refuses them.
     pub removing: Set<proto.Id> = Set.new()
     pub status_checks: Map<proto.Id, u64> = Map.new()
+    pub file_index: FileIndex = FileIndex {}
     pub env: Option<proto.ResolvedEnvironment> = .None
     pub term: Option<TermSelection> = .None
     pub env_waiters: Vec<Deferred> = []

@@ -158,6 +158,7 @@ pub fn Core.on_remove_checked(mut core: Core, reply: Reply, workspace_id: proto.
     core.drop_graph(workspace_id)
     core.forget_run_workspace(workspace_id)
     let _ = core.status_checks.remove(workspace_id)
+    core.file_index.forget(workspace_id)
     let rules = core.worktree_ignores.get_cloned(ws.project_id) ?? []
     rules.retain { r => r.path != canonical }
     rules.push(rule)
@@ -438,6 +439,7 @@ pub fn Core.on_rescanned(mut core: Core, reply: Option<Reply>, project_id: proto
         core.drop_graph(id)
         core.forget_run_workspace(id)
         let _ = core.status_checks.remove(id)
+        core.file_index.forget(id)
         if managed && !result.explicit.contains(id) {
             notices.push("worktree ${id.text()} created by Forge was removed outside the app")
         }

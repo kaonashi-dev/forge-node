@@ -390,6 +390,7 @@ priv fn Core.finish_reset(mut core: Core, failed: u64) -> Result<proto.Response,
     core.sessions.clear()
     core.removing.clear()
     core.status_checks.clear()
+    core.file_index.clear()
     core.launches.clear()
     core.restarting.clear()
     core.spec_forget_all()
@@ -450,6 +451,7 @@ pub fn Core.drop_project(mut core: Core, project_id: proto.Id) -> Result<proto.R
         let _ = core.workspaces.remove(id)
         core.drop_graph(id)
         let _ = core.status_checks.remove(id)
+        core.file_index.forget(id)
     }
     let _ = core.projects.remove(project_id)
     core.spec_forget_project(project_id)
