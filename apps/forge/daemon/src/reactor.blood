@@ -406,7 +406,6 @@ pub fn Core.fire_timers(mut core: Core) needs { std.sys.Host, std.os.Libc, pty.P
             .UsageSweep => core.on_usage_timer()
             .PrAgentDue => {}
             .DeliverMail => core.deliver_mail()
-            .SubmitPointer { session_id, terminal_id } => core.submit_pointer(session_id, terminal_id)
         }
     }
 }

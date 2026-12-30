@@ -285,10 +285,9 @@ priv fn Core.deliver_pointer(mut core: Core, id: proto.Id) needs { std.sys.Host,
     if count == 0 { return }
     let .Some(t) = core.terminals.get_view(tid) else { return }
     let bytes = term.paste(proto.pointer_line(count), t.engine.modes())
-    if core.write_pty(tid, move bytes).is_err() { return }
+    if core.paste_and_enter(tid, move bytes, .Pointer { session_id: id }).is_err() { return }
     core.report_activity(id, .Input)
     let _ = core.ledger.mail.submitting.insert(id)
-    core.timers.push(.{ at: Core.now() + 100_000_000, kind: .SubmitPointer { session_id: id, terminal_id: tid } })
 }
 
 pub fn Core.submit_pointer(mut core: Core, id: proto.Id, tid: proto.Id) {

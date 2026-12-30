@@ -38,13 +38,12 @@ pub enum TimerKind {
     EditorDue { session_id: proto.Id }
     /// Wakes the reactor so `Core.settle_actions` sees a readiness, dependency or idle deadline.
     ActionWake
-    /// The Enter that follows a delivered prompt's paste.
+    /// The Enter that follows a paste into an agent, and what was held behind it.
     PromptSubmit { terminal_id: proto.Id }
     UsageSweep
     /// A pull-request agent's deadline, seen by `Core.settle_pr_agents`.
     PrAgentDue
     DeliverMail
-    SubmitPointer { session_id: proto.Id, terminal_id: proto.Id }
 }
 
 @derive(Eq, Show)

@@ -55,8 +55,7 @@ pub struct AgentsState {
     pub external_waiters: Vec<ExternalNext> = []
     pub external_scanning: bool = false
     pub pending_prompts: Map<proto.Id, PendingPrompt> = Map.new()
-    /// Typed input that arrived between a prompt's paste and its Enter, written after the Enter.
-    pub held_input: Map<proto.Id, Vec<Vec<u8>>> = Map.new()
+    pub held_input: Map<proto.Id, HeldLane> = Map.new()
     pub conversations: Map<proto.Id, (u32, str)> = Map.new()
 }
 

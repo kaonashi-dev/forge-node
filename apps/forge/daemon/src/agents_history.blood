@@ -390,7 +390,7 @@ pub fn Core.send_context(mut core: Core, reply: Reply, kind: proto.ClientKind, m
     if (try core.db.insert_envelope(envelope)) is .Err(e) { return .Now(.Err(db_err(e))) }
     if terminal is .Some(tid) {
         let modes = match core.terminals.get_view(tid) { .Some(t) => t.engine.modes(), .None => proto.TermModes {} }
-        let _ = core.write_pty(tid, encode_context_paste(paste, label, modes))
+        let _ = core.send_input(tid, encode_context_paste(paste, label, modes))
     }
     .Now(.Ok(.Ack))
 }

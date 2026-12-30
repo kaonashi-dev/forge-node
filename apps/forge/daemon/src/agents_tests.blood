@@ -149,3 +149,13 @@ test "a resolved transcript outlives its process and a new pid looks again" {
         assert none.is_none()
     }
 }
+
+test "what was held behind an Enter leaves in order and a second paste waits for its own Enter" {
+    let ctx = proto.Id.parse("01a2bd13-b48c-7000-8000-000000000001")
+    let second: EnterFor = .Prompt { reply: .None, context: ctx }
+    let (writes, next) = release_held([.Bytes(b"typed"), .Bytes(b"paste"), .Enter(second.clone()), .Bytes(b"late")])
+    assert writes == [b"typed", b"paste"]
+    assert next == .Some(HeldLane { enter: second, after: [.Bytes(b"late")] })
+    let (rest, none) = release_held([.Bytes(b"x")])
+    assert rest == [b"x"] && none.is_none()
+}
