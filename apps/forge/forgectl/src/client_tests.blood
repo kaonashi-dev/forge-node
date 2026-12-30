@@ -1,0 +1,44 @@
+namespace forgectl
+
+// The writer never stops, so a drain that read until the socket was quiet would never return.
+test "a drain returns while the daemon keeps sending" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let one = proto.encode_frame(proto.DaemonMessage.Event(proto.DaemonEvent.FileChanged { workspace_id: proto.Id { hi: 1, lo: 1 }, path: "x" }))?
+        let frame: Vec<u8> = []
+        for _ in 0..4096 { for b in one { frame.push(b) } }
+        let (near, far) = std.sys.Unix.pair()?
+        let raw = std.os.Fd.borrow(near).raw_fd()
+        let c = Client { fd: .Some(move near), raw_fd: raw }
+        let stop = std.sync.Shared.new_atomic<u64>(0)
+        let spawned = std.sys.Thread.spawn((move far, frame, stop.share()), { move args => {
+            let (fd, bytes, flag) = move args
+            loop {
+                if flag.with({ a => a.load(.Acquire) }) != 0 { break }
+                let sent: Result<(), std.sys.IoError> = try std.sys.Net.send(fd, bytes)
+                if sent.is_err() { break }
+            }
+            std.sys.Net.close_quiet(move fd)
+            std.sync.Shared.release_atomic(move flag)
+        } })
+        let writer = match move spawned {
+            .Ok(t) => move t
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                let (fd, _, flag) = move arg
+                std.sys.Net.close_quiet(move fd)
+                std.sync.Shared.release_atomic(move flag)
+                std.sync.Shared.release_atomic(move stop)
+                c.close()
+                assert false
+                return
+            }
+        }
+        c.drain()
+        let still = c.connected && c.events.is_empty() && c.frames.is_empty()
+        stop.with { a => a.store(1, .Release) }
+        c.close()
+        std.sys.Thread.join(move writer)
+        std.sync.Shared.release_atomic(move stop)
+        assert still
+    }
+}
