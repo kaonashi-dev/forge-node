@@ -331,8 +331,8 @@ test "v2 supersedes migrated rows and keeps only conversation text" {
         fixture_db(path, [
             add_session("a", "/w", "old", 1)
             add_session("b", "/w", "legacy", 2)
-            ("CREATE TABLE session_v2 AS SELECT * FROM session WHERE id = 'a'", [])
-            ("UPDATE session_v2 SET title = 'current', time_updated = 3", [])
+            ("CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT NOT NULL, title TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, time_archived INTEGER, model TEXT)", [])
+            ("INSERT INTO session_v2 (id, directory, title, time_created, time_updated) VALUES ('a', '/w', 'current', 0, 3)", [])
             ("CREATE TABLE session_message (session_id TEXT, seq INTEGER, type TEXT, data TEXT)", [])
             ("INSERT INTO session_message VALUES ('a', 1, 'user', '{\"text\":\"ask\"}'), ('a', 2, 'assistant', '{\"content\":[{\"type\":\"reasoning\",\"text\":\"private\"},{\"type\":\"text\",\"text\":\"one\"},{\"type\":\"text\",\"text\":\"two\"}]}'), ('a', 3, 'idle', '{}'), ('a', 4, 'assistant', '{\"content\":[{\"type\":\"tool\"}]}')", [])
         ])?
@@ -342,5 +342,23 @@ test "v2 supersedes migrated rows and keeps only conversation text" {
         assert found[0].messages == 3
         assert found[0].last_reply == .Some("one\ntwo")
         assert opencode_db_conversation(path, "a", 2) == [DbTurn { role: "user", text: "ask" }, DbTurn { role: "assistant", text: "one\ntwo" }]
+    }
+}
+
+// More tool-only rows than one page sit after the last prose; they must not use up the limit.
+test "a v2 conversation's tail of tool calls does not hide its turns" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("oc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "opencode.db")
+        let rows: Vec<(str, Vec<bsqlite.OwnedVal>)> = [
+            ("CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT NOT NULL, title TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)", [])
+            ("INSERT INTO session_v2 VALUES ('a', '/w', 't', 1, 2)", [])
+            ("CREATE TABLE session_message (session_id TEXT, seq INTEGER, type TEXT, data TEXT)", [])
+            ("INSERT INTO session_message VALUES ('a', 1, 'user', '{\"text\":\"ask\"}'), ('a', 2, 'assistant', '{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}')", [])
+        ]
+        for seq in 3..100 { rows.push(("INSERT INTO session_message VALUES ('a', ?1, 'assistant', '{\"content\":[{\"type\":\"tool\"}]}')", [.Int(seq.to_i64())])) }
+        fixture_db(path, rows)?
+        assert opencode_db_conversation(path, "a", 2) == [DbTurn { role: "user", text: "ask" }, DbTurn { role: "assistant", text: "done" }]
     }
 }

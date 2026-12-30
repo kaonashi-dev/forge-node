@@ -196,21 +196,54 @@ priv fn is_v2_session(mut conn: bsqlite.Database, session_id: str) -> bool needs
     rows.len() > 0
 }
 
+/// Rows a `session_v2` conversation is read in while it looks for turns with prose.
+const DB_V2_PAGE: i64 = 64
+
 /// A `session_v2` conversation, oldest first: a user row's `text`, an assistant row's `text`
-/// content joined by newlines. `preview` keeps the newest assistant prose only.
+/// content joined by newlines. Rows without prose (tool calls, reasoning only) do not count
+/// against `limit`; `preview` looks at the newest `limit` assistant rows for one with prose.
+/// The prose is read here rather than in SQL, whose `json_each` inside a correlated
+/// subquery bsqlite does not answer as SQLite does.
 priv fn v2_turns(mut conn: bsqlite.Database, session_id: str, limit: i64, preview: bool) -> Vec<DbTurn> needs { std.sys.Fs } {
-    let sql = "SELECT type, CASE type WHEN 'user' THEN json_extract(data, '$$.text') ELSE (SELECT group_concat(json_extract(value, '$$.text'), char(10)) FROM json_each(data, '$$.content') WHERE json_extract(value, '$$.type') = 'text') END AS prose FROM session_message WHERE session_id = ?1 AND type IN ('assistant','user') AND (?2 = 0 OR type = 'assistant') AND json_valid(data) AND (?2 = 1 OR length(trim(prose)) > 0) ORDER BY seq DESC LIMIT ?3"
-    let rows = conn.query_params(sql, [text_val(session_id), .Int(if preview { 1 } else { 0 }), .Int(limit)]) catch { _ => return [] }
+    let kinds = if preview { "type = 'assistant'" } else { "type IN ('assistant','user')" }
+    let sql = "SELECT type, data FROM session_message WHERE session_id = ?1 AND $kinds ORDER BY seq DESC LIMIT ?2 OFFSET ?3"
+    let want: u64 = if preview { 1 } else if limit < 0 { 0 } else { limit.to_u64() }
+    let page: i64 = if preview { limit } else { DB_V2_PAGE }
     let turns: Vec<DbTurn> = []
-    for i in 0..rows.len() {
-        let .Some(role) = cell_text(rows, i, 0) else { continue }
-        let .Some(text) = cell_text(rows, i, 1) else { continue }
-        if text.trim().is_empty() { continue }
-        turns.push(DbTurn { role, text })
-        if preview { break }
+    let offset: i64 = 0
+    while turns.len() < want && page > 0 {
+        let rows = conn.query_params(sql, [text_val(session_id), .Int(page), .Int(offset)]) catch { _ => break }
+        for i in 0..rows.len() {
+            if turns.len() >= want { break }
+            let .Some(role) = cell_text(rows, i, 0) else { continue }
+            let .Some(blob) = cell_text(rows, i, 1) else { continue }
+            let .Some(text) = v2_prose(role, blob) else { continue }
+            turns.push(DbTurn { role, text })
+        }
+        if preview || rows.len() < page.to_u64() { break }
+        offset += page
     }
     turns.reverse()
     turns
+}
+
+priv fn v2_prose(role: str, blob: str) -> Option<str> {
+    let value = std.json.Value.parse(blob) catch { _ => return .None }
+    let text: str = if role == "user" {
+        agents.json_str(value, "text") ?? ""
+    } else {
+        let parts: Vec<str> = []
+        if value.get_view("content") is .Some(content) {
+            for i in 0..content.len() {
+                let .Some(item) = content.at_view(i) else { continue }
+                let kind: Option<str> = match item.get_view("type") { .Some(t) => t.as_str(), .None => .None }
+                if kind != .Some("text") { continue }
+                if item.get_view("text") is .Some(t) && t.as_str() is .Some(piece) { parts.push(piece) }
+            }
+        }
+        std.text.join(parts, "\n")
+    }
+    if text.trim().is_empty() { .None } else { .Some(text) }
 }
 
 priv fn last_model(mut conn: bsqlite.Database, session_id: str) -> Option<str> needs { std.sys.Fs } {
