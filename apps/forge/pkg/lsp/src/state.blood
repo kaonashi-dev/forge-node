@@ -1,0 +1,103 @@
+/// What a server is doing, from `initialize`, `$/progress` and rust-analyzer's
+/// `experimental/serverStatus`.
+namespace lsp
+
+priv const MAX_PROGRESS_TOKENS: u64 = 64
+priv const MAX_TITLE_BYTES: u64 = 200
+
+@derive(Eq, Show)
+pub enum Status {
+    /// Spawned; `initialize` has not been answered.
+    Starting
+    /// Initialized, with work-done progress or a non-quiescent server status in flight. Requests
+    /// are accepted but may answer incompletely.
+    Indexing { title: str, percentage: Option<u32> }
+    Ready
+    /// Terminal: the process is gone or was given up on.
+    Exited { reason: str }
+}
+
+priv struct Progress {
+    priv token: str
+    priv title: str
+    priv percentage: Option<u32>
+}
+
+priv struct ServerStatus {
+    priv quiescent: bool
+    priv message: Option<str>
+}
+
+pub struct State {
+    pub initialized: bool = false
+    pub exited: Option<str> = .None
+    priv progress: Vec<Progress> = []
+    priv server_status: Option<ServerStatus> = .None
+}
+
+priv fn title_from(latest: Option<Progress>, fallback: Option<str>) -> str {
+    match latest {
+        .Some(p) => p.title.clone()
+        .None => (fallback ?? "Indexing").clone()
+    }
+}
+
+pub fn State.status(s: State) -> Status {
+    if s.exited is .Some(reason) { return .Exited { reason: reason.clone() } }
+    if !s.initialized { return .Starting }
+    let latest: Option<Progress> = if s.progress.is_empty() { .None } else { .Some(s.progress[s.progress.len() - 1].clone()) }
+    let percentage: Option<u32> = match latest { .Some(p) => p.percentage, .None => .None }
+    // rust-analyzer's own status outranks token bookkeeping: it stays non-quiescent between
+    // progress tokens, and quiescent while a long-lived token is still open.
+    match s.server_status {
+        .Some(st) => if st.quiescent { .Ready } else { .Indexing { title: title_from(latest, st.message), percentage } }
+        .None => if latest.is_some() { .Indexing { title: title_from(latest, .None), percentage } } else { .Ready }
+    }
+}
+
+priv fn get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !v.is_object() { return .None }
+    match (try v.get(key)) { .Ok(found) => .Some(found), .Err(_) => .None }
+}
+
+pub fn State.apply_progress(mut s: State, params: std.json.Value) {
+    let .Some(token_value) = get(params, "token") else { return }
+    let token = token_value.as_str() ?? token_value.encode()
+    let .Some(value) = get(params, "value") else { return }
+    let percentage: Option<u32> = match get(value, "percentage") {
+        .Some(p) => match p.as_u64() { .Some(n) => .Some(std.num.min(n, 100).to_u32()), .None => .None }
+        .None => .None
+    }
+    let existing: Option<u64> = .None
+    for i in 0..s.progress.len() { if s.progress[i].token == token { existing = .Some(i); break } }
+    let kind: str = match get(value, "kind") { .Some(k) => k.as_str() ?? "", .None => "" }
+    match kind {
+        "begin" => {
+            if existing is .Some(i) { let _ = try s.progress.remove(i) }
+            if s.progress.len() < MAX_PROGRESS_TOKENS {
+                let title = match get(value, "title") { .Some(t) => t.as_str() ?? "", .None => "" }
+                s.progress.push(Progress { token, title: clip(title, MAX_TITLE_BYTES), percentage })
+            }
+        }
+        "report" => if existing is .Some(i) && percentage.is_some() { s.progress[i].percentage = percentage }
+        "end" => if existing is .Some(i) { let _ = try s.progress.remove(i) }
+        _ => {}
+    }
+}
+
+pub fn State.apply_server_status(mut s: State, params: std.json.Value) {
+    let .Some(q) = get(params, "quiescent") else { return }
+    let .Some(quiescent) = q.as_bool() else { return }
+    let message: Option<str> = match get(params, "message") {
+        .Some(m) => match m.as_str() { .Some(t) => .Some(clip(t, MAX_TITLE_BYTES)), .None => .None }
+        .None => .None
+    }
+    s.server_status = .Some(ServerStatus { quiescent, message })
+}
+
+pub fn State.tokens(s: State) -> u64 { s.progress.len() }
+
+pub fn clip(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    text[..text.floor_char_boundary(max)].clone()
+}

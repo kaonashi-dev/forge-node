@@ -66,6 +66,9 @@ pub struct EditorReveal {
 pub struct Editor {
     pub session_id: proto.Id
     pub workspace_id: proto.Id
+    /// The external place this read-only editor was opened for: a file outside the checkout,
+    /// with no git marks and no disk sync.
+    pub external: Option<u64> = .None
     pub slot: u64
     pub looking_up: bool = false
     pub next_lookup: Option<DefinitionLookup> = .None
@@ -232,7 +235,7 @@ priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
 }
 
 /// The buffer is read: bind the control socket, write the row and spawn the editor.
-pub fn Core.on_editor_opened(mut core: Core, reply: Option<Reply>, workspace_id: proto.Id, move opened: Result<EditorBuffer, proto.ProtocolError>, line: Option<u32>, read_only: bool, autosave: bool, move reveal: Option<EditorReveal>) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+pub fn Core.on_editor_opened(mut core: Core, reply: Option<Reply>, workspace_id: proto.Id, move opened: Result<EditorBuffer, proto.ProtocolError>, line: Option<u32>, read_only: bool, autosave: bool, move reveal: Option<EditorReveal>, move external: Option<ExternalPlace>) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
     let buffer = match move opened {
         .Ok(b) => b
         .Err(e) => {
@@ -258,6 +261,7 @@ pub fn Core.on_editor_opened(mut core: Core, reply: Option<Reply>, workspace_id:
         }
     }
     let file = buffer.file
+    if external is .Some(place) { file.path = place.display.clone() }
     let spec = core.shell_spec(session_id, ws.path, .None)
     let args: Vec<str> = ["--control", socket_path.clone()]
     if core.config.editor_surface is .Dom { args.push("--headless") }
@@ -308,6 +312,7 @@ pub fn Core.on_editor_opened(mut core: Core, reply: Option<Reply>, workspace_id:
         read_only
         revision: file.revision.clone()
         reveal
+        external: match external { .Some(place) => .Some(place.id), .None => .None }
     })
     core.sessions.insert(session_id, session.clone())
     core.broadcast(proto.DaemonEvent.SessionCreated(session))
@@ -619,7 +624,7 @@ priv fn Core.on_open_editor_message(mut core: Core, session_id: proto.Id, move m
             if core.finish_disk(session_id, request_id).is_some() { core.refresh_editor_disk(session_id) }
             let _ = core.finish_reload(session_id, request_id)
         }
-        .FindDefinition { request_id, symbol, position, text, .. } => core.find_definition_at(session_id, request_id, move symbol, position, text.is_some())
+        .FindDefinition { request_id, symbol, position, text, .. } => core.find_definition_at(session_id, request_id, move symbol, position, move text)
         .RunDiagnostics { request_id } => core.request_diagnostics(session_id, request_id)
         .ChangeDetails { request_id, line } => core.request_change_details(session_id, request_id, line)
         .OpenPath { request_id, path, line, column, external, from } => {
@@ -781,7 +786,8 @@ pub fn Core.editor_request(mut core: Core, reply: Reply, move request: proto.Req
 /// may have landed since the refusal.
 priv fn Core.reload_editor(mut core: Core, reply: Reply, session_id: proto.Id) -> Answer needs { pty.PtySys, std.os.Libc } {
     let (workspace_id, path) = match core.editor_target(session_id) { .Ok(t) => t, .Err(e) => return .Now(.Err(e)) }
-    if !core.editors.contains(session_id) { return .Now(.Err(proto.ProtocolError.not_found("editor session"))) }
+    let .Some(e) = core.editors.get_view(session_id) else { return .Now(.Err(proto.ProtocolError.not_found("editor session"))) }
+    if e.external.is_some() { return .Now(.Err(proto.ProtocolError.invalid_request("this file is outside the checkout"))) }
     let .Some(w) = core.workspaces.get_view(workspace_id) else { return .Now(.Err(proto.ProtocolError.not_found("workspace"))) }
     if !core.jobs.submit(Job.EditorRead { session_id, root: w.path.clone(), path, purpose: .Reload { reply } }) {
         return .Now(.Err(proto.ProtocolError.internal("the daemon is shutting down")))
@@ -829,14 +835,35 @@ pub fn Core.on_editor_read(mut core: Core, session_id: proto.Id, path: str, purp
 /// Follows a definition out of an editor that holds one buffer: the editor that already holds the
 /// file moves its caret, otherwise a new one opens; either way the GUI is asked to show it.
 priv fn Core.editor_open_path(mut core: Core, session_id: proto.Id, path: str, external: Option<u64>, target: EditorReveal) -> () needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } fails { proto.ProtocolError } {
-    if external.is_some() { fail proto.ProtocolError.not_found("that place is no longer known") }
     let .Some(s) = core.sessions.get_view(session_id) else { fail proto.ProtocolError.invalid_request("no such editor session") }
     let workspace_id = s.workspace_id
+    let place: Option<ExternalPlace> = match external {
+        .Some(id) => match core.external_place(workspace_id, id) {
+            .Some(p) => .Some(p)
+            .None => fail proto.ProtocolError.not_found("that place is no longer known")
+        }
+        .None => .None
+    }
+    let shown_path = match place { .Some(p) => p.display.clone(), .None => path.clone() }
+    let reveal = target.clone()
+    if core.editors.get_view(session_id) is .Some(origin) && origin.external is .Some(id) && reveal.from is .Some(f) {
+        let marked = f.clone()
+        marked.external = .Some(id)
+        reveal.from = .Some(marked)
+    }
     let live: Option<proto.Id> = .None
     for x in core.sessions.values_view() {
         if live.is_some() || !(x.kind is .Editor) || x.workspace_id != workspace_id || x.state.is_terminal() || !core.editors.contains(x.id) { continue }
-        if x.editor is .Some(state) && state.path == path { live = .Some(x.id) }
+        let same_place = match core.editors.get_view(x.id) { .Some(e) => e.external == external, .None => false }
+        if x.editor is .Some(state) && state.path == shown_path && same_place { live = .Some(x.id) }
     }
+    if live.is_none() && place is .Some(p) {
+        match core.open_external_editor(workspace_id, p, reveal) {
+            .Ok(_) => return
+            .Err(e) => fail e
+        }
+    }
+    let target = reveal
     let .Some(shown) = live else {
         match core.open_editor(.None, workspace_id, path, .Some(target.line), false, false, .Some(target.clone())) {
             .Ok(_) => return
@@ -848,7 +875,7 @@ priv fn Core.editor_open_path(mut core: Core, session_id: proto.Id, path: str, e
         .Ok(_) => {}
         .Err(e) => fail e
     }
-    core.broadcast(proto.DaemonEvent.EditorFocusRequested { session_id: shown, workspace_id, path: path.clone() })
+    core.broadcast(proto.DaemonEvent.EditorFocusRequested { session_id: shown, workspace_id, path: shown_path.clone() })
 }
 
 // ---- Saves and path mutations, one at a time
@@ -1038,7 +1065,7 @@ pub fn Core.invalidate_editor_files(mut core: Core, workspace_id: proto.Id, path
 /// one unanswered change at a time, with any further ask owed rather than queued.
 pub fn Core.refresh_editor_disk(mut core: Core, session_id: proto.Id) needs { pty.PtySys, std.os.Libc } {
     let .Some(e) = core.editors.get_view(session_id) else { return }
-    if e.phase != .Open { return }
+    if e.phase != .Open || e.external.is_some() { return }
     if e.disk.is_some() || e.disk_reading {
         let _ = core.editors.modify(session_id) { e => e.disk_owed = true }
         return
@@ -1153,6 +1180,7 @@ priv fn Core.on_editor_disk_conflict(mut core: Core, session_id: proto.Id, reque
 /// Marks are decoration: a git failure leaves the gutter as it was and never takes the buffer.
 pub fn Core.request_marks(mut core: Core, session_id: proto.Id, path: str, text: str) needs { pty.PtySys, std.os.Libc } {
     let .Some(e) = core.editors.get_view(session_id) else { return }
+    if e.external.is_some() { return }
     let .Some(w) = core.workspaces.get_view(e.workspace_id) else { return }
     let lines = text.lines().len()
     let _ = core.jobs.submit(Job.EditorMarks { session_id, root: w.path.clone(), path: path.clone(), lines })

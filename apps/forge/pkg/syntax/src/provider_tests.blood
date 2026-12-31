@@ -1,0 +1,525 @@
+namespace syntax
+
+priv fn sx_write(root: str, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$root/$rel"
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? root.clone())?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn sx_git(root: str, args: [str]) needs { std.sys.Process, std.sys.Env } fails { git.Error } {
+    let _ = git.run_git(root, args)?.ok(args)?
+}
+
+/// A repository holding `fixture`; the root is canonical, as the daemon's is.
+priv fn sx_repo(dir: str, fixture: [(str, str)]) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, git.Error } {
+    let root = std.sys.Fs.resolve(dir)?
+    sx_git(root, ["init", "-q"])?
+    for (path, text) in fixture { sx_write(root, path, text)? }
+    root
+}
+
+priv fn sx_ask(root: str, source: str, symbol: str) -> Lookup needs { Ts } {
+    Lookup { root: root.clone(), source: source.clone(), symbol: symbol.clone(), limit: 50, deadline: deadline_after_ms(20_000) }
+}
+
+/// The caret at the start of the `nth` (from 0) occurrence of `needle`.
+priv fn sx_caret(text: str, needle: str, nth: u64) -> (u32, u32) {
+    let at: u64 = 0
+    let seen: u64 = 0
+    loop {
+        let found = std.text.find_from(text, needle, at) catch { NotFound => { assert false; return (0, 0) } }
+        if seen == nth { at = found; break }
+        seen += 1
+        at = found + 1
+    }
+    let line: u32 = 1
+    let start: u64 = 0
+    for i in 0..at { if text.byte(i) == '\n' { line += 1; start = i + 1 } }
+    (line, utf16_column(text[start..], at - start))
+}
+
+priv fn sx_line_of(text: str, needle: str) -> u32 {
+    let at = std.text.find(text, needle) catch { NotFound => { assert false; return 0 } }
+    let line: u32 = 1
+    for i in 0..at { if text.byte(i) == '\n' { line += 1 } }
+    line
+}
+
+priv fn sx_places(a: Answer) -> Vec<(str, u32)> { [(c.path.clone(), c.line) for c in a.candidates] }
+
+priv fn sx_find(cache: view std.sync.Shared<std.sync.Mutex<Cache>>, q: Lookup) -> Answer needs { Ts, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    find(cache, q) catch { _ => { assert false; Answer {} } }
+}
+
+priv fn sx_cache() -> std.sync.Shared<std.sync.Mutex<Cache>> { shared_cache() }
+
+/// Every symbol is found at the line of its declaring needle, from `source`.
+priv fn sx_declares(fixture: [(str, str)], source: str, expected: [(str, str, str)]) needs { Ts, std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, git.Error } {
+    let dir = std.r#test.TempDir.with_prefix("syntax")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let root = sx_repo(dir.path(), fixture)?
+    let cache = sx_cache()
+    defer std.sync.Shared.release_mutex(move cache)
+    for (symbol, path, needle) in expected {
+        let text = for (p, t) in fixture { if p == path { break t.clone() } } else { "" }
+        let answer = sx_find(cache, sx_ask(root, source, symbol))
+        let want: Vec<(str, u32)> = [(path.clone(), sx_line_of(text, needle))]
+        assert sx_places(answer) == want
+        assert answer.authoritative
+        assert answer.candidates[0].confidence == .Syntactic
+    }
+}
+
+test "the language table's paths are parsed only when a grammar is compiled in" {
+    assert supports("src/main.rs")
+    assert supports("web/app.tsx")
+    assert !supports("build.gradle.kts")
+    assert !supports("README.md")
+}
+
+priv const RUST: str = "pub struct Store { pub items: Vec<u8> }\npub enum Mode { Fast, Slow(u8) }\npub union Bits { a: u32 }\npub trait Render { type Output; fn render(&self); }\npub type Alias = Store;\npub const LIMIT: usize = 4;\nstatic mut COUNTER: u32 = 0;\nimpl Store { pub fn open() -> Self { Store { items: vec![] } } }\npub fn helper() {}\nmod inner {}\nmacro_rules! shout { () => {}; }\n"
+
+test "rust items variants fields and constants are definitions" {
+    provide { Ts, std.sys.Host } {
+        sx_declares([("src/lib.rs", RUST), ("src/main.rs", "fn main() {}\n")], "src/main.rs", [
+            ("Store", "src/lib.rs", "pub struct Store"), ("items", "src/lib.rs", "pub items"), ("Mode", "src/lib.rs", "pub enum Mode")
+            ("Fast", "src/lib.rs", "Fast"), ("Slow", "src/lib.rs", "Slow"), ("Bits", "src/lib.rs", "union Bits")
+            ("Render", "src/lib.rs", "trait Render"), ("Output", "src/lib.rs", "type Output"), ("render", "src/lib.rs", "fn render")
+            ("Alias", "src/lib.rs", "type Alias"), ("LIMIT", "src/lib.rs", "const LIMIT"), ("COUNTER", "src/lib.rs", "static mut COUNTER")
+            ("open", "src/lib.rs", "fn open"), ("helper", "src/lib.rs", "fn helper"), ("inner", "src/lib.rs", "mod inner")
+            ("shout", "src/lib.rs", "macro_rules! shout")
+        ])?
+    }
+}
+
+priv const TYPESCRIPT: str = "export interface Shape { area(): number; label: string }\nexport type Id = string;\nexport enum Color { Red, Green = 2 }\nexport abstract class Base { abstract draw(): void; }\nexport class Circle extends Base { radius = 1; draw() {} }\nexport const LIMIT = 4;\nexport function make(): Circle { return new Circle(); }\nexport const build = (n: number) => n;\ndeclare function external(x: number): void;\nnamespace Space { }\n"
+
+test "typescript interfaces aliases enums classes and constants are definitions" {
+    provide { Ts, std.sys.Host } {
+        sx_declares([("src/shapes.ts", TYPESCRIPT), ("src/view.tsx", "export const View = () => <div />;\n")], "src/view.tsx", [
+            ("Shape", "src/shapes.ts", "interface Shape"), ("area", "src/shapes.ts", "area()"), ("label", "src/shapes.ts", "label:")
+            ("Id", "src/shapes.ts", "type Id"), ("Color", "src/shapes.ts", "enum Color"), ("Red", "src/shapes.ts", "Red")
+            ("Green", "src/shapes.ts", "Green"), ("Base", "src/shapes.ts", "abstract class Base"), ("Circle", "src/shapes.ts", "class Circle")
+            ("radius", "src/shapes.ts", "radius"), ("LIMIT", "src/shapes.ts", "const LIMIT"), ("make", "src/shapes.ts", "function make")
+            ("build", "src/shapes.ts", "const build"), ("external", "src/shapes.ts", "function external"), ("Space", "src/shapes.ts", "namespace Space")
+        ])?
+        let dir = std.r#test.TempDir.with_prefix("syntax")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = sx_repo(dir.path(), [("src/shapes.ts", TYPESCRIPT)])?
+        let cache = sx_cache()
+        defer std.sync.Shared.release_mutex(move cache)
+        let draw = sx_find(cache, sx_ask(root, "src/view.tsx", "draw"))
+        assert draw.candidates.len() == 2
+        sx_declares([("src/view.tsx", "export function View() { return <div />; }\n"), ("src/main.ts", "View();\n")], "src/main.ts", [("View", "src/view.tsx", "function View")])?
+    }
+}
+
+priv const JAVASCRIPT: str = "export class Widget { size = 2; paint() {} }\nexport function mount() {}\nconst handlers = { onClick: () => {} };\nexport const VERSION = \"1\";\nvar legacy = 1;\n"
+
+test "javascript classes functions fields and constants are definitions" {
+    provide { Ts, std.sys.Host } {
+        sx_declares([("lib/widget.js", JAVASCRIPT), ("lib/main.mjs", "mount();\n")], "lib/main.mjs", [
+            ("Widget", "lib/widget.js", "class Widget"), ("size", "lib/widget.js", "size"), ("paint", "lib/widget.js", "paint")
+            ("mount", "lib/widget.js", "function mount"), ("onClick", "lib/widget.js", "onClick"), ("handlers", "lib/widget.js", "const handlers")
+            ("VERSION", "lib/widget.js", "const VERSION"), ("legacy", "lib/widget.js", "var legacy")
+        ])?
+    }
+}
+
+priv const PYTHON: str = "LIMIT = 4\nfirst, second = 1, 2\n\nclass Store:\n    kind = \"store\"\n\n    def open(self):\n        return self\n\ndef helper():\n    pass\n"
+
+test "python classes functions and module constants are definitions" {
+    provide { Ts, std.sys.Host } {
+        sx_declares([("pkg/store.py", PYTHON), ("pkg/main.py", "helper()\n")], "pkg/main.py", [
+            ("LIMIT", "pkg/store.py", "LIMIT"), ("second", "pkg/store.py", "first, second"), ("Store", "pkg/store.py", "class Store")
+            ("kind", "pkg/store.py", "kind"), ("open", "pkg/store.py", "def open"), ("helper", "pkg/store.py", "def helper")
+        ])?
+    }
+}
+
+priv const GO: str = "package store\n\nconst Limit = 4\nvar Default = New()\n\ntype Store struct {\n\tItems []byte\n}\n\ntype Opener interface {\n\tOpen() error\n}\n\ntype ID = string\n\nfunc New() *Store { return &Store{} }\n\nfunc (s *Store) Close() error { return nil }\n"
+
+test "go types functions methods and package names are definitions" {
+    provide { Ts, std.sys.Host } {
+        sx_declares([("store/store.go", GO), ("cmd/main.go", "package main\n")], "cmd/main.go", [
+            ("Limit", "store/store.go", "Limit"), ("Default", "store/store.go", "Default"), ("Store", "store/store.go", "type Store")
+            ("Items", "store/store.go", "Items"), ("Opener", "store/store.go", "type Opener"), ("Open", "store/store.go", "Open()")
+            ("ID", "store/store.go", "type ID"), ("New", "store/store.go", "func New"), ("Close", "store/store.go", "Close")
+        ])?
+    }
+}
+
+test "a declaration in a comment or a string is not one" {
+    provide { Ts, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("syntax")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = sx_repo(dir.path(), [("src/a.rs", "// fn ghost() {}\nconst NOTE: &str = \"fn ghost() {}\";\n/* struct ghost; */\n"), ("src/b.py", "# def ghost(): pass\nx = 'def ghost(): pass'\n")])?
+        let cache = sx_cache()
+        defer std.sync.Shared.release_mutex(move cache)
+        let answer = sx_find(cache, sx_ask(root, "src/a.rs", "ghost"))
+        assert answer.candidates.is_empty()
+        assert !answer.authoritative
+    }
+}
+
+test "the buffer overrides the saved source" {
+    provide { Ts, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("syntax")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = sx_repo(dir.path(), [("src/main.rs", "fn main() {}\n"), ("src/other.rs", "fn other() {}\n")])?
+        let cache = sx_cache()
+        defer std.sync.Shared.release_mutex(move cache)
+        let q = sx_ask(root, "src/main.rs", "fresh")
+        q.buffer = .Some("fn main() {}\n\nfn fresh() {}\n")
+        assert sx_places(sx_find(cache, q)) == [("src/main.rs", 3u32)]
+        let other = sx_ask(root, "src/other.rs", "main")
+        other.buffer = .Some("fn other() {}\n")
+        assert sx_places(sx_find(cache, other)) == [("src/main.rs", 1u32)]
+        // The stale saved copy is not offered beside the buffer.
+        let main = sx_ask(root, "src/main.rs", "main")
+        main.buffer = .Some("\n\nfn main() {}\n")
+        assert sx_places(sx_find(cache, main)) == [("src/main.rs", 3u32)]
+    }
+}
+
+priv fn sx_local(fixture: [(str, str)], source: str, symbol: str, needle: str, nth: u64) -> Answer needs { Ts, std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, git.Error } {
+    let dir = std.r#test.TempDir.with_prefix("syntax")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let root = sx_repo(dir.path(), fixture)?
+    let text = for (p, t) in fixture { if p == source { break t.clone() } } else { "" }
+    let q = sx_ask(root, source, symbol)
+    q.position = .Some(sx_caret(text, needle, nth))
+    let cache = sx_cache()
+    defer std.sync.Shared.release_mutex(move cache)
+    sx_find(cache, q)
+}
+
+priv fn sx_assert_local(a: Answer, expected: Vec<(str, u32)>) {
+    assert sx_places(a) == expected
+    assert a.authoritative
+    for c in a.candidates { assert c.confidence == .Local }
+}
+
+test "a rust parameter or let shadows the global item" {
+    provide { Ts, std.sys.Host } {
+        let text = "fn value() -> u8 { 1 }\n\nfn first(value: u8) -> u8 {\n    value + 1\n}\n\nfn second() -> u8 {\n    let value = 2;\n    let value = value + 1;\n    value\n}\n\nfn third() -> u8 {\n    value()\n}\n"
+        let files = [("src/lib.rs", text)]
+        sx_assert_local(sx_local(files, "src/lib.rs", "value", "value + 1", 0)?, [("src/lib.rs", 3u32)])
+        sx_assert_local(sx_local(files, "src/lib.rs", "value", "value + 1", 1)?, [("src/lib.rs", 8u32)])
+        sx_assert_local(sx_local(files, "src/lib.rs", "value", "value\n}", 0)?, [("src/lib.rs", 9u32)])
+        sx_assert_local(sx_local(files, "src/lib.rs", "value", "value()", 1)?, [("src/lib.rs", 1u32)])
+    }
+}
+
+test "rust patterns closures and match arms bind locals but variants do not" {
+    provide { Ts, std.sys.Host } {
+        let text = "fn run(input: Option<u8>) {\n    if let Some(inner) = input {\n        drop(inner);\n    }\n    let f = |item: u8| item;\n    match input {\n        None => {}\n        Some(other) => drop(other),\n    }\n}\n"
+        let files = [("src/lib.rs", text)]
+        sx_assert_local(sx_local(files, "src/lib.rs", "inner", "inner)", 1)?, [("src/lib.rs", 2u32)])
+        sx_assert_local(sx_local(files, "src/lib.rs", "item", "item;", 0)?, [("src/lib.rs", 5u32)])
+        sx_assert_local(sx_local(files, "src/lib.rs", "other", "other)", 1)?, [("src/lib.rs", 8u32)])
+        let none = sx_local(files, "src/lib.rs", "None", "None", 0)?
+        for c in none.candidates { assert c.confidence != .Local }
+    }
+}
+
+test "a member access is never a local" {
+    provide { Ts, std.sys.Host } {
+        let text = "struct S { len: u8 }\nfn f(s: S, len: u8) -> u8 {\n    s.len + len\n}\n"
+        let member = sx_local([("src/lib.rs", text.clone())], "src/lib.rs", "len", "len +", 0)?
+        assert sx_places(member) == [("src/lib.rs", 1u32)]
+        assert member.candidates[0].confidence == .Syntactic
+        sx_assert_local(sx_local([("src/lib.rs", text)], "src/lib.rs", "len", "len\n", 0)?, [("src/lib.rs", 2u32)])
+    }
+}
+
+test "ecma parameters and block bindings are locals" {
+    provide { Ts, std.sys.Host } {
+        let ts = "export function size(): number { return 1; }\nexport function area(size: number) {\n  return size * 2;\n}\nexport function other() {\n  const { size } = { size: 3 };\n  return size;\n}\n"
+        sx_assert_local(sx_local([("src/a.ts", ts.clone())], "src/a.ts", "size", "size * 2", 0)?, [("src/a.ts", 2u32)])
+        sx_assert_local(sx_local([("src/a.ts", ts)], "src/a.ts", "size", "size;", 0)?, [("src/a.ts", 6u32)])
+        let js = "function size() {}\nfunction area(size) {\n  return size * 2;\n}\nconst run = (size) => size;\n"
+        sx_assert_local(sx_local([("src/a.js", js.clone())], "src/a.js", "size", "size * 2", 0)?, [("src/a.js", 2u32)])
+        sx_assert_local(sx_local([("src/a.js", js)], "src/a.js", "size", "size;", 0)?, [("src/a.js", 5u32)])
+        let tsx = "export const App = (props: { name: string }) => {\n  const name = props.name;\n  return <b>{name}</b>;\n};\n"
+        sx_assert_local(sx_local([("src/a.tsx", tsx)], "src/a.tsx", "name", "name}", 0)?, [("src/a.tsx", 2u32)])
+    }
+}
+
+test "python function bindings are locals and class bodies do not leak" {
+    provide { Ts, std.sys.Host } {
+        let text = "count = 0\n\nclass Store:\n    count = 1\n\n    def total(self, count):\n        return count\n\n    def size(self):\n        return count\n\ndef run():\n    for count in range(3):\n        pass\n    return count\n"
+        let files = [("pkg/a.py", text)]
+        sx_assert_local(sx_local(files, "pkg/a.py", "count", "count\n", 0)?, [("pkg/a.py", 6u32)])
+        sx_assert_local(sx_local(files, "pkg/a.py", "count", "count\n", 1)?, [("pkg/a.py", 1u32)])
+        sx_assert_local(sx_local(files, "pkg/a.py", "count", "count\n", 2)?, [("pkg/a.py", 13u32)])
+    }
+}
+
+test "go parameters and short declarations are locals" {
+    provide { Ts, std.sys.Host } {
+        let text = "package main\n\nfunc value() int { return 1 }\n\nfunc use(value int) int {\n\treturn value\n}\n\nfunc other() int {\n\tvalue := 2\n\tvalue := value + 1\n\treturn value\n}\n"
+        let files = [("main.go", text)]
+        sx_assert_local(sx_local(files, "main.go", "value", "value\n}", 0)?, [("main.go", 5u32)])
+        sx_assert_local(sx_local(files, "main.go", "value", "value + 1", 0)?, [("main.go", 10u32)])
+        sx_assert_local(sx_local(files, "main.go", "value", "value\n}", 1)?, [("main.go", 11u32)])
+    }
+}
+
+priv const STRINGS: str = "export const UI_STRINGS = {\n  title: \"Pago\",\n  errors: {\n    timeout: \"Tarde\",\n  },\n} as const;\nexport const OTHER = { title: \"x\" };\n"
+
+test "a constant object's keys are found through the object that holds them" {
+    provide { Ts, std.sys.Host } {
+        let view = "import { UI_STRINGS } from \"./strings\";\nexport const View = () => (\n  <p>{UI_STRINGS.title} {UI_STRINGS.errors.timeout}</p>\n);\n"
+        let files = [("src/strings.ts", STRINGS), ("src/View.tsx", view)]
+        let title = sx_local(files, "src/View.tsx", "title", "title}", 0)?
+        assert sx_places(title) == [("src/strings.ts", 2u32)]
+        assert title.authoritative
+        assert title.candidates[0].confidence == .Syntactic
+        let nested = sx_local(files, "src/View.tsx", "timeout", "timeout}", 0)?
+        assert sx_places(nested) == [("src/strings.ts", 4u32)]
+    }
+}
+
+test "a key in an ordinary object literal is not a declaration" {
+    provide { Ts, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("syntax")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = sx_repo(dir.path(), [("src/a.ts", "export function send() {\n  post({ title: \"x\" });\n  return { title: 1 };\n}\n")])?
+        let cache = sx_cache()
+        defer std.sync.Shared.release_mutex(move cache)
+        assert sx_find(cache, sx_ask(root, "src/a.ts", "title")).candidates.is_empty()
+    }
+}
+
+test "a destructured props field resolves to its declared type" {
+    provide { Ts, std.sys.Host } {
+        let types = "export interface PayinData {\n  amount: number;\n}\nexport interface Banner {\n  amount: string;\n}\n"
+        let view = "import type { PayinData } from \"./types\";\ninterface Props {\n  data: PayinData;\n}\nexport function View({ data }: Props) {\n  return data.amount;\n}\n"
+        let other = "export interface Steps {\n  amount?: string;\n}\n"
+        let answer = sx_local([("src/types.ts", types), ("src/View.tsx", view), ("src/Steps.tsx", other)], "src/View.tsx", "amount", "amount;", 0)?
+        assert sx_places(answer) == [("src/types.ts", 2u32)]
+        assert answer.candidates[0].confidence == .Syntactic
+    }
+}
+
+test "a rust method on a field resolves to the field's type" {
+    provide { Ts, std.sys.Host } {
+        let text = "struct Cache;\nimpl Cache {\n    fn get(&self) {}\n}\nstruct Map;\nimpl Map {\n    fn get(&self) {}\n}\nstruct Store {\n    cache: Cache,\n}\nimpl Store {\n    fn read(&self) {\n        self.cache.get();\n    }\n}\n"
+        assert sx_places(sx_local([("src/lib.rs", text)], "src/lib.rs", "get", "get();", 0)?) == [("src/lib.rs", 3u32)]
+    }
+}
+
+test "a member on a receiver nothing declares is offered as a guess" {
+    provide { Ts, std.sys.Host } {
+        let types = "export interface A {\n  label: string;\n}\n"
+        let view = "export function show(props: unknown) {\n  return (props as any).x + thing.label;\n}\n"
+        let answer = sx_local([("src/types.ts", types), ("src/view.ts", view)], "src/view.ts", "label", "label;", 0)?
+        assert sx_places(answer) == [("src/types.ts", 2u32)]
+        // `thing` is not `A`: the name matched, the member did not.
+        assert answer.candidates[0].confidence == .Heuristic
+    }
+}
+
+test "closer files come first and another family is dropped once one answers" {
+    provide { Ts, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("syntax")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = sx_repo(dir.path(), [
+            ("src/a/main.rs", "fn main() { thing(); }\n"), ("src/a/near.rs", "pub fn thing() {}\n"), ("src/a/b/deep.rs", "pub fn thing() {}\n")
+            ("aaa/far.rs", "pub fn thing() {}\n"), ("src/a/script.py", "def thing():\n    pass\n")
+        ])?
+        let cache = sx_cache()
+        defer std.sync.Shared.release_mutex(move cache)
+        let paths: Vec<str> = [c.path.clone() for c in sx_find(cache, sx_ask(root, "src/a/main.rs", "thing")).candidates]
+        assert paths == ["src/a/near.rs", "src/a/b/deep.rs", "aaa/far.rs"]
+        // Another family answers when the source's own has nothing.
+        assert sx_places(sx_find(cache, sx_ask(root, "src/a/script.py", "main"))) == [("src/a/main.rs", 1u32)]
+    }
+}
+
+test "a parse budget truncates and the caller limit does not cost authority" {
+    provide { Ts, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("syntax")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = sx_repo(dir.path(), [("src/main.rs", "fn main() {}\n")])?
+        for n in 0..MAX_FILES_PARSED + 10 { sx_write(root, "src/m$n.rs", "pub fn thing() {}\n")? }
+        let cache = sx_cache()
+        defer std.sync.Shared.release_mutex(move cache)
+        let q = sx_ask(root, "src/main.rs", "thing")
+        q.limit = 10_000
+        let first = sx_find(cache, q)
+        assert first.candidates.len() == MAX_FILES_PARSED
+        assert first.truncated && !first.authoritative
+        // The cache answers past the parse budget.
+        let second = sx_find(cache, q)
+        assert second.candidates.len() == MAX_FILES_PARSED + 10
+        assert !second.truncated && second.authoritative
+        q.limit = 3
+        let fresh = sx_cache()
+        defer std.sync.Shared.release_mutex(move fresh)
+        let limited = sx_find(fresh, q)
+        assert limited.candidates.len() == 3
+        assert limited.truncated && limited.authoritative
+    }
+}
+
+test "the cache spares a second parse until the file changes or is invalidated" {
+    provide { Ts, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("syntax")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = sx_repo(dir.path(), [("src/main.rs", "fn main() {}\n"), ("src/lib.rs", "pub fn thing() {}\n")])?
+        let cache = sx_cache()
+        defer std.sync.Shared.release_mutex(move cache)
+        let q = sx_ask(root, "src/main.rs", "thing")
+        assert sx_find(cache, q).candidates.len() == 1
+        assert parses_of(cache) == 1
+        assert sx_find(cache, q).candidates.len() == 1
+        assert parses_of(cache) == 1
+        sx_write(root, "src/lib.rs", "\npub fn thing() {}\n")?
+        assert sx_places(sx_find(cache, q)) == [("src/lib.rs", 2u32)]
+        assert parses_of(cache) == 2
+        invalidate_shared(cache, root, .Some("src/lib.rs"))
+        let _ = sx_find(cache, q)
+        assert parses_of(cache) == 3
+        invalidate_shared(cache, "/elsewhere", .None)
+        let _ = sx_find(cache, q)
+        assert parses_of(cache) == 3
+        invalidate_shared(cache, root, .None)
+        let _ = sx_find(cache, q)
+        assert parses_of(cache) == 4
+    }
+}
+
+test "an expired lookup stops and says so" {
+    provide { Ts, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("syntax")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = sx_repo(dir.path(), [("src/lib.rs", "pub fn thing() {}\n")])?
+        let q = sx_ask(root, "src/main.rs", "thing")
+        q.deadline = 1
+        let cache = sx_cache()
+        defer std.sync.Shared.release_mutex(move cache)
+        let answer = sx_find(cache, q)
+        assert answer.candidates.is_empty() && answer.truncated && !answer.authoritative
+    }
+}
+
+test "outside git or outside its grammars the answer is empty" {
+    provide { Ts, std.sys.Host } {
+        let plain = std.r#test.TempDir.with_prefix("syntax")?
+        defer std.r#test.TempDir.close_quiet(move plain)
+        let outside = std.sys.Fs.resolve(plain.path())?
+        sx_write(outside, "src/lib.rs", "pub fn thing() {}\n")?
+        let cache = sx_cache()
+        defer std.sync.Shared.release_mutex(move cache)
+        let none = sx_find(cache, sx_ask(outside, "src/main.rs", "thing"))
+        assert none.candidates.is_empty() && !none.truncated && !none.authoritative
+        let dir = std.r#test.TempDir.with_prefix("syntax")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = sx_repo(dir.path(), [("src/lib.rs", "pub fn thing() {}\n"), ("app/Main.kt", "fun thing() {}\n")])?
+        let kotlin = sx_find(cache, sx_ask(root, "app/Main.kt", "thing"))
+        assert kotlin.candidates.is_empty() && !kotlin.truncated && !kotlin.authoritative
+    }
+}
+
+test "a source path that climbs out is refused" {
+    provide { Ts, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("syntax")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = sx_repo(dir.path(), [("src/lib.rs", "pub fn thing() {}\n")])?
+        let cache = sx_cache()
+        defer std.sync.Shared.release_mutex(move cache)
+        let refused = try find(cache, sx_ask(root, "../x.rs", "thing"))
+        assert refused is .Err(files.FsError.EscapesWorkspace(_))
+    }
+}
+
+test "columns count utf16 and long lines are clamped on a char boundary" {
+    provide { Ts, std.sys.Host } {
+        let long = "pub fn thing() {} // ${std.text.repeat("é", 400)}\n"
+        let text = "/* 😀 */ pub fn wide() {}\n$long"
+        let dir = std.r#test.TempDir.with_prefix("syntax")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = sx_repo(dir.path(), [("src/lib.rs", text), ("src/main.rs", "fn main() {}\n")])?
+        let cache = sx_cache()
+        defer std.sync.Shared.release_mutex(move cache)
+        assert sx_find(cache, sx_ask(root, "src/main.rs", "wide")).candidates[0].column == 17
+        let shown = sx_find(cache, sx_ask(root, "src/main.rs", "thing")).candidates[0].text
+        assert shown.len() <= MAX_TEXT_BYTES && shown.starts_with("pub fn thing")
+    }
+}
+
+priv fn sx_symbols(path: str, source: str) -> (Vec<str>, Vec<str>, Vec<(str, str)>) needs { Ts } {
+    let .Some(found) = symbols(path, source) else { assert false; return ([], [], []) }
+    let calls: Vec<str> = []
+    for c in found.calls { if !calls.contains(c.name) { calls.push(c.name.clone()) } }
+    calls.sort_by { a, b => a.cmp(b) }
+    (calls, found.imports, found.inherits)
+}
+
+test "rust calls uses and trait impls are symbols" {
+    provide { Ts } {
+        let source = "use crate::store::Store;\nmod net;\nstruct Disk;\nimpl Render for Disk { fn render(&self) { helper(); self.flush(); store::open(); } }\nfn helper() {}\n"
+        let (calls, imports, inherits) = sx_symbols("src/lib.rs", source)
+        assert calls == ["flush", "helper", "open"]
+        assert imports == ["crate::store::Store", "net"]
+        assert inherits == [("Disk", "Render")]
+        let .Some(found) = symbols("src/lib.rs", source) else { assert false; return }
+        let helper = for d in found.definitions { if d.name == "helper" { break Option<Symbol>.Some(d.clone()) } } else { Option<Symbol>.None }
+        let .Some(h) = helper else { assert false; return }
+        assert h.kind == "function"
+        assert h.signature == "fn helper() {}"
+        assert source[h.span.0..h.span.1] == "fn helper() {}"
+    }
+}
+
+test "typescript calls imports extends and implements are symbols" {
+    provide { Ts } {
+        let (calls, imports, inherits) = sx_symbols("web/app.ts", "import { open } from './store';\nclass Circle extends Base implements Shape { draw() { open(); this.paint(); new Brush(); } }\ninterface Round extends Shape {}\n")
+        assert calls == ["Brush", "open", "paint"]
+        assert imports == ["./store"]
+        assert inherits == [("Circle", "Base"), ("Circle", "Shape"), ("Round", "Shape")]
+    }
+}
+
+test "tsx calls and imports are symbols" {
+    provide { Ts } {
+        let (calls, imports, _) = sx_symbols("web/app.tsx", "import React from 'react';\nexport function App() { return render(<div/>); }\n")
+        assert calls == ["render"]
+        assert imports == ["react"]
+    }
+}
+
+test "javascript calls imports and extends are symbols" {
+    provide { Ts } {
+        let (calls, imports, inherits) = sx_symbols("web/app.js", "import { open } from './store.js';\nclass Circle extends Base { draw() { open(); this.paint(); } }\n")
+        assert calls == ["open", "paint"]
+        assert imports == ["./store.js"]
+        assert inherits == [("Circle", "Base")]
+    }
+}
+
+test "python calls imports and base classes are symbols" {
+    provide { Ts } {
+        let (calls, imports, inherits) = sx_symbols("app/disk.py", "import os.path\nfrom store import open_store\nclass Disk(Base, Mixin):\n    def run(self):\n        open_store()\n        self.flush()\n")
+        assert calls == ["flush", "open_store"]
+        assert imports == ["os.path", "store"]
+        assert inherits == [("Disk", "Base"), ("Disk", "Mixin")]
+    }
+}
+
+test "go calls and imports are symbols and nothing inherits" {
+    provide { Ts } {
+        let (calls, imports, inherits) = sx_symbols("cmd/main.go", "package main\nimport (\n\t\"fmt\"\n\t\"example.com/store\"\n)\nfunc main() { fmt.Println(); helper(); store.Open() }\nfunc helper() {}\n")
+        assert calls == ["Open", "Println", "helper"]
+        assert imports == ["fmt", "example.com/store"]
+        assert inherits.is_empty()
+    }
+}
+
+test "a file without a grammar has no symbols" {
+    provide { Ts } {
+        assert symbols("README.md", "# title").is_none()
+    }
+}

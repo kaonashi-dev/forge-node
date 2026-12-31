@@ -1,0 +1,35 @@
+namespace store
+
+priv fn gr_id(n: u8) -> Vec<u8> {
+    let id: Vec<u8> = Vec.filled(16, 0u8)
+    id[15] = n
+    id
+}
+
+test "a stored graph replaces the project's rows and loads back in the Rust daemon's order" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = rust_db(dir)?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+        db.upsert_project(mk_project(1, "/tmp/forge-demo"))?
+        let project = tid(1).text()
+        let location = db.shared_location() ?? ""
+        let c = connect_at(location)?
+        defer Conn.close(move c)
+        assert c.load_graph(project)?.is_none()
+        let nodes = [
+            GraphNodeRow { id: gr_id(2), kind: "Function", path: "b.rs", name: "callee", line: 3, signature: "fn callee()" }
+            GraphNodeRow { id: gr_id(1), kind: "File", path: "a.rs", name: "a.rs", line: 0 }
+        ]
+        let edges = [GraphEdgeRow { src: gr_id(1), dst: gr_id(2), kind: "Calls" }]
+        c.replace_graph(project, "abc", nodes, edges, ["a.rs"])?
+        c.replace_graph(project, "def", nodes, edges, ["b.rs"])?
+        let .Some(stored) = c.load_graph(project)? else { assert false; return }
+        assert stored.git_oid == "def"
+        assert stored.nodes.len() == 2 && stored.nodes[0].path == "a.rs" && stored.nodes[1].signature == "fn callee()"
+        assert stored.edges.len() == 1 && stored.edges[0].src == gr_id(1) && stored.edges[0].kind == "Calls"
+        assert c.graph_dirty_paths(project)? == ["b.rs"]
+    }
+}

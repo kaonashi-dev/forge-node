@@ -56,7 +56,7 @@ pub fn exe_dir(env_home: Option<str>) -> Option<str> needs { std.sys.Env, std.sy
 
 /// `forge-daemon run`: the singleton lock, the data lock, the database, the socket, then the
 /// reactor until a signal or `StopDaemon`.
-pub fn run_daemon() -> u8 needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix, std.sys.Threads, files.RenameSys } {
+pub fn run_daemon() -> u8 needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix, std.sys.Threads, files.RenameSys, syntax.Ts, lsp.LspSys } {
     let startup = match resolve_startup() {
         .Ok(s) => s
         .Err(why) => {
@@ -334,11 +334,12 @@ pub fn Core.finish(mut core: Core, move done: Done) needs { std.sys.Host, std.os
         }
         .Git(done) => core.finish_git(move done)
         .Worktree(d) => core.on_worktree_done(move d)
-        .EditorOpened { reply, workspace_id, opened, line, read_only, autosave, reveal } => core.on_editor_opened(reply, workspace_id, move opened, line, read_only, autosave, move reveal)
+        .EditorOpened { reply, workspace_id, opened, line, read_only, autosave, reveal, external } => core.on_editor_opened(reply, workspace_id, move opened, line, read_only, autosave, move reveal, move external)
         .EditorSaved { session_id, request_id, path, text, outcome } => core.on_editor_saved(session_id, request_id, path, text, move outcome)
         .EditorRead { session_id, path, purpose, read } => core.on_editor_read(session_id, path, purpose, move read)
         .Definition { lookup, answer } => core.finish_definition(lookup, move answer)
         .Graph(result) => core.finish_graph(move result)
+        .GraphLoaded { reply, workspace, action, graph } => core.finish_graph_load(reply, workspace, move action, move graph)
         .EditorMarks { session_id, path, marks } => core.on_editor_marks(session_id, path, move marks)
         .EditorHunk { session_id, request_id, hunk } => core.on_editor_hunk(session_id, request_id, move hunk)
         .EditorRenamed { reply, workspace_id, from, to, result } => core.on_editor_renamed(reply, workspace_id, from, to, move result)

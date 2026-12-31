@@ -1,0 +1,35 @@
+namespace daemon
+
+test "a graph survives the shared rows, and rows keyed another way load the same" {
+    let g = files.CodeGraph {
+        nodes: [
+            proto.GraphNode { kind: .File, path: "a.rs", name: "a.rs", line: 0 }
+            proto.GraphNode { kind: .Function, path: "a.rs", name: "main", line: 1, signature: "fn main()" }
+            proto.GraphNode { kind: .ExternalCall, path: "", name: "println", line: 0 }
+        ]
+        edges: [files.CodeEdge { from: 0, to: 1, kind: "defines" }, files.CodeEdge { from: 1, to: 2, kind: "calls" }]
+    }
+    let (nodes, edges) = graph_rows(g)
+    assert nodes[1].kind == "Function" && nodes[1].lang == "rust" && nodes[1].id.len() == 16
+    assert edges[1].kind == "Calls"
+    let back = graph_from_rows(store.StoredGraph { git_oid: "abc", nodes, edges })
+    assert back.nodes == g.nodes
+    assert back.edges == g.edges
+
+    // The Rust daemon keys nodes by a hash; only consistency between nodes and edges matters.
+    let hashed = store.StoredGraph {
+        git_oid: "abc"
+        nodes: [
+            store.GraphNodeRow { id: Vec.filled(16, 7u8), kind: "Function", path: "b.rs", name: "callee", line: 4 }
+            store.GraphNodeRow { id: Vec.filled(16, 9u8), kind: "Function", path: "b.rs", name: "caller", line: 1 }
+            store.GraphNodeRow { id: Vec.filled(16, 3u8), kind: "Module", path: "b.rs", name: "unknown", line: 1 }
+        ]
+        edges: [
+            store.GraphEdgeRow { src: Vec.filled(16, 9u8), dst: Vec.filled(16, 7u8), kind: "Calls" }
+            store.GraphEdgeRow { src: Vec.filled(16, 9u8), dst: Vec.filled(16, 3u8), kind: "Calls" }
+        ]
+    }
+    let loaded = graph_from_rows(hashed)
+    assert loaded.nodes.len() == 2
+    assert loaded.edges == [files.CodeEdge { from: 1, to: 0, kind: "calls" }]
+}

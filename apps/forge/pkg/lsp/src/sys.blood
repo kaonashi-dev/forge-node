@@ -1,0 +1,16 @@
+/// The process calls `native/lsp_shim.c` makes for the service thread; each returns a negative
+/// errno on failure.
+namespace lsp
+
+pub shareable extern service LspSys {
+    fn spawn(argv: [u8], envp: [u8], cwd: [u8], mut fds: [i32]) -> i32 = "forge_lsp_spawn";
+    fn read(fd: i32, mut buf: [u8]) -> i64 = "forge_lsp_read";
+    fn write(fd: i32, bytes: [u8]) -> i64 = "forge_lsp_write";
+    fn close(fd: i32) = "forge_lsp_close";
+    fn reap(pid: i32) -> i32 = "forge_lsp_reap";
+    fn signal(pid: i32, sig: i32, leader: bool) = "forge_lsp_signal";
+    fn group_alive(pid: i32) -> bool = "forge_lsp_group_alive";
+}
+
+pub const SIGTERM: i32 = 15
+pub const SIGKILL: i32 = 9

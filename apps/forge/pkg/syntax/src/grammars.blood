@@ -1,0 +1,135 @@
+/// The compiled-in grammars and their tags and locals queries; `queries_data.blood` holds the
+/// query text `crates/syntax-index` embeds.
+namespace syntax
+
+pub const GRAMMARS: [str; 6] = ["rust", "typescript", "tsx", "javascript", "python", "go"]
+
+/// What each capture of a locals query means.
+@derive(Copy, Eq)
+pub enum LocalRole {
+    Scope
+    /// Names bound directly in it are invisible to the scopes nested in it.
+    IsolatedScope
+    /// Visible from its own position onward.
+    Definition
+    /// Visible throughout its scope.
+    HoistedDefinition
+    /// A `Definition` inside it is visible only once it ends, so `let x = x + 1` resolves the
+    /// right-hand `x` to an earlier binding.
+    Declaration
+    Reference
+    /// A name looked up on something else (`a.b`, `a::b`), never a local.
+    Member
+    Other
+}
+
+pub struct Compiled {
+    pub grammar: str
+    pub language: Language
+    pub tags: Query
+    /// The tags query's capture names, by index.
+    pub names: Vec<str>
+    /// Index of `@name`; `names.len()` when the query has none.
+    pub name: u32
+    pub parent: Option<u32>
+    pub definition: Vec<bool>
+    pub locals: Option<Query>
+    pub roles: Vec<LocalRole>
+}
+
+pub fn language_of(grammar: str) -> Option<Language> needs { Ts } {
+    match grammar {
+        "rust" => .Some(Ts.rust())
+        "typescript" => .Some(Ts.typescript())
+        "tsx" => .Some(Ts.tsx())
+        "javascript" => .Some(Ts.javascript())
+        "python" => .Some(Ts.python())
+        "go" => .Some(Ts.go())
+        _ => .None
+    }
+}
+
+priv fn capture_names(q: Query) -> Vec<str> needs { Ts } {
+    let names: Vec<str> = []
+    let buf: [u8; 128] = [0u8; 128]
+    for i in 0..Ts.capture_count(q) {
+        let len = Ts.capture_name(q, i, mut buf)
+        names.push(std.text.from_utf8_lossy(buf[..len]))
+    }
+    names
+}
+
+priv fn role_of(name: str) -> LocalRole {
+    match name {
+        "local.scope" => .Scope
+        "local.scope.isolated" => .IsolatedScope
+        "local.definition" => .Definition
+        "local.definition.hoisted" => .HoistedDefinition
+        "local.declaration" => .Declaration
+        "local.reference" => .Reference
+        "local.member" => .Member
+        _ => .Other
+    }
+}
+
+priv fn index_of(names: Vec<str>, name: str) -> Option<u32> {
+    for i in 0..names.len() { if names[i] == name { return .Some(i.to_u32()) } }
+    .None
+}
+
+/// `None` for an unknown grammar, or a query that does not compile, which
+/// `every embedded query compiles` rules out for the built-ins.
+pub fn compile(grammar: str) -> Option<Compiled> needs { Ts } {
+    let .Some(language) = language_of(grammar) else { return .None }
+    let .Some(tags_text) = tags_query(grammar) else { return .None }
+    let .Some(tags) = Ts.query_new(language, std.bytes.of_str(tags_text).view_of()) else { return .None }
+    let names = capture_names(tags)
+    let definition: Vec<bool> = []
+    for n in names { definition.push(n.starts_with("definition.")) }
+    let name = index_of(names, "name") ?? names.len().to_u32()
+    let parent = index_of(names, "parent")
+    let locals_text = locals_query(grammar) ?? ""
+    let locals: Option<Query> = .None
+    let roles: Vec<LocalRole> = []
+    if !locals_text.trim().is_empty() {
+        let .Some(q) = Ts.query_new(language, std.bytes.of_str(locals_text).view_of()) else {
+            Ts.query_delete(tags)
+            return .None
+        }
+        for n in capture_names(q) { roles.push(role_of(n)) }
+        locals = .Some(q)
+    }
+    .Some(Compiled { grammar: grammar.clone(), language, tags, names, name, parent, definition, locals, roles })
+}
+
+pub fn Compiled.close(c: Compiled) needs { Ts } {
+    Ts.query_delete(c.tags)
+    if c.locals is .Some(q) { Ts.query_delete(q) }
+}
+
+/// Grammars compiled on first use within one lookup or build; `close` frees them.
+pub struct Grammars {
+    priv compiled: Vec<Compiled> = []
+    priv failed: Vec<str> = []
+}
+
+pub fn Grammars.get(mut g: Grammars, grammar: str) -> Option<u64> needs { Ts } {
+    for i in 0..g.compiled.len() { if g.compiled[i].grammar == grammar { return .Some(i) } }
+    for f in g.failed { if f == grammar { return .None } }
+    match compile(grammar) {
+        .Some(c) => {
+            g.compiled.push(c)
+            .Some(g.compiled.len() - 1)
+        }
+        .None => {
+            g.failed.push(grammar.clone())
+            .None
+        }
+    }
+}
+
+pub fn Grammars.at(g: Grammars, index: u64) -> Compiled { g.compiled[index].clone() }
+
+pub fn Grammars.close(g: Grammars) needs { Ts } {
+    for c in g.compiled { c.close() }
+}

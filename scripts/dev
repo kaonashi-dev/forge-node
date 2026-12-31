@@ -199,12 +199,14 @@ case "$cmd" in
         check)
           bun scripts/generate.ts --check
           bun pkg/files/scripts/generate.ts --check
+          bun pkg/syntax/scripts/generate.ts --check
           blood check
           blood test --all-reaching
           ;;
         build | conformance)
           bun scripts/generate.ts
           bun pkg/files/scripts/generate.ts
+          bun pkg/syntax/scripts/generate.ts
           mkdir -p "$forge_out"
           blood build daemon.main -o "$forge_out/forge-daemon" "${@:3}"
           blood build forgectl.main -o "$forge_out/forgectl" "${@:3}"

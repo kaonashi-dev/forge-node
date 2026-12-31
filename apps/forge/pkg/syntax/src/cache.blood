@@ -1,0 +1,127 @@
+/// Per-file definitions, so a second lookup in a warm checkout parses only what changed.
+namespace syntax
+
+/// Bookkeeping per entry, so a cache of many tiny files is not costed as free.
+priv const ENTRY_OVERHEAD: u64 = 128
+priv const DEFINITION_OVERHEAD: u64 = 96
+
+pub fn weight(definitions: Vec<Definition>) -> u64 {
+    let total = ENTRY_OVERHEAD
+    for d in definitions {
+        total += DEFINITION_OVERHEAD + d.name.len() + d.text.len()
+        if d.container is .Some(c) { total += c.len() }
+        if d.annotation is .Some(a) { total += a.len() }
+    }
+    total
+}
+
+/// What a file looked like when it was parsed.
+@derive(Copy, Eq)
+pub struct Stamp {
+    pub len: u64
+    pub modified: i64
+}
+
+priv struct Entry {
+    priv stamp: Stamp
+    priv definitions: Vec<Definition>
+    priv weight: u64
+    priv used: u64
+}
+
+/// Bounded by entry count and by the bytes its definitions hold; the least recently used entry
+/// goes first.
+pub struct Cache {
+    priv entries: Map<str, Entry> = Map.new()
+    priv roots: Map<str, str> = Map.new()
+    priv weight: u64 = 0
+    priv clock: u64 = 0
+    priv max_entries: u64
+    priv max_weight: u64
+    /// Files parsed by the lookups that used this cache.
+    pub parses: u64 = 0
+}
+
+pub fn Cache.new(max_entries: u64, max_weight: u64) -> Cache { Cache { max_entries, max_weight } }
+
+priv fn key(root: str, path: str) -> str { "$root\u{0}$path" }
+
+pub fn Cache.get(mut c: Cache, root: str, path: str, stamp: Stamp) -> Option<Vec<Definition>> {
+    c.clock += 1
+    let clock = c.clock
+    let k = key(root, path)
+    let found: Option<Vec<Definition>> = .None
+    let .Some(at) = c.entries.index_of_str_opt(k) else { return .None }
+    c.entries.with_value_mut(at) { e =>
+        if e.stamp == stamp {
+            e.used = clock
+            found = .Some(e.definitions.clone())
+        }
+    }
+    found
+}
+
+pub fn Cache.put(mut c: Cache, root: str, path: str, stamp: Stamp, definitions: Vec<Definition>) {
+    let w = weight(definitions)
+    if w > c.max_weight || c.max_entries == 0 { return }
+    c.clock += 1
+    let k = key(root, path)
+    if c.entries.remove(k) is .Some(old) { c.weight -= old.weight }
+    c.entries.insert(k.clone(), Entry { stamp, definitions: definitions.clone(), weight: w, used: c.clock })
+    c.roots.insert(k, root.clone())
+    c.weight += w
+    while c.entries.len() > c.max_entries || c.weight > c.max_weight {
+        let oldest: Option<str> = .None
+        let least = std.u64.MAX
+        let names = c.entries.keys_view()
+        let values = c.entries.values_view()
+        for i in 0..names.len() {
+            if values[i].used < least { least = values[i].used; oldest = .Some(names[i].clone()) }
+        }
+        let .Some(name) = oldest else { break }
+        if c.entries.remove(name) is .Some(gone) { c.weight -= gone.weight }
+        let _ = c.roots.remove(name)
+    }
+}
+
+/// Forget cached definitions under `root`: one workspace-relative `path`, or every file when
+/// `None`.
+pub fn Cache.invalidate(mut c: Cache, root: str, path: Option<str>) {
+    let gone: Vec<str> = []
+    let names = c.roots.keys_view()
+    let owners = c.roots.values_view()
+    for i in 0..names.len() {
+        let name = names[i].clone()
+        if owners[i] != root { continue }
+        if path is .Some(p) && name != key(root, p) { continue }
+        gone.push(name.clone())
+    }
+    for name in gone {
+        if c.entries.remove(name) is .Some(e) { c.weight -= e.weight }
+        let _ = c.roots.remove(name)
+    }
+}
+
+pub fn Cache.len(c: Cache) -> u64 { c.entries.len() }
+
+/// The cache every lookup of a daemon shares; each operation holds the lock for one map step,
+/// never across a parse.
+pub fn shared_cache() -> std.sync.Shared<std.sync.Mutex<Cache>> { std.sync.Shared.new_mutex(Cache.new(CACHE_ENTRIES, CACHE_BYTES)) }
+
+priv fn locked_get(cache: view std.sync.Shared<std.sync.Mutex<Cache>>, root: str, path: str, stamp: Stamp) -> Option<Vec<Definition>> {
+    std.sync.Shared.with_mutex(cache) { c => c.get(root, path, stamp) }
+}
+
+priv fn locked_put(cache: view std.sync.Shared<std.sync.Mutex<Cache>>, root: str, path: str, stamp: Stamp, definitions: Vec<Definition>) {
+    std.sync.Shared.with_mutex(cache) { c => c.put(root, path, stamp, definitions) }
+}
+
+priv fn locked_parsed(cache: view std.sync.Shared<std.sync.Mutex<Cache>>) {
+    std.sync.Shared.with_mutex(cache) { c => c.parses += 1 }
+}
+
+pub fn parses_of(cache: view std.sync.Shared<std.sync.Mutex<Cache>>) -> u64 { std.sync.Shared.with_mutex(cache) { c => c.parses } }
+
+pub fn invalidate_shared(cache: view std.sync.Shared<std.sync.Mutex<Cache>>, root: str, path: Option<str>) {
+    std.sync.Shared.with_mutex(cache) { c => c.invalidate(root, path) }
+}

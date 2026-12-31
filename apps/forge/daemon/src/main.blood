@@ -4,7 +4,7 @@ namespace daemon
 priv const USAGE: str = "usage: forge-daemon [run | info | stats | stop [--grace SECS] | dump]"
 
 pub fn main() -> u8 needs { std.sys.Host, std.os.Libc, std.sys.Threads } {
-    provide { Posix, pty.PtySys, files.RenameSys } {
+    provide { Posix, pty.PtySys, files.RenameSys, syntax.Ts, lsp.LspSys } {
         let args = std.os.args()
         let command = if args.len() > 0 { args[0].clone() } else { "run" }
         match command {

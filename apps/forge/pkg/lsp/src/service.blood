@@ -1,0 +1,975 @@
+/// The thread that owns every language server: one server per (server id, root), started by the
+/// first lookup that needs it and never by opening a file. At most `max_servers` run at once,
+/// idle ones are stopped, and a crashing one backs off and then gives up. One poller waits on
+/// every server's pipes and on a waker for new asks, so nothing here sleeps to check.
+namespace lsp
+
+/// Documents kept open in one server; the least recently asked about is closed.
+priv const MAX_OPEN_DOCUMENTS: u64 = 64
+priv const PROBE_TIMEOUT_NS: u64 = 3 * 1_000_000_000
+/// A failed probe is retried after this long; a success stays valid until the binary changes.
+priv const PROBE_FAILURE_TTL_NS: u64 = 30 * 1_000_000_000
+/// How long a lookup waits for a server it just started before answering without it.
+priv const FIRST_ANSWER_WAIT_NS: u64 = 1_500_000_000
+priv const SHUTDOWN_GRACE_NS: u64 = 2_000_000_000
+priv const TERM_GRACE_NS: u64 = 1_000_000_000
+/// A server that has not drained its stdin for this long is declared stalled and killed.
+priv const WRITER_STALL_NS: u64 = 5_000_000_000
+priv const MAX_MESSAGE_BYTES: u64 = 32 * 1024 * 1024
+priv const STDERR_RING_BYTES: u64 = 64 * 1024
+priv const EXIT_STDERR_BYTES: u64 = 1024
+priv const MAX_LOG_BYTES: u64 = 300
+priv const MAX_CONFIGURATION_ITEMS: u64 = 256
+priv const METHOD_NOT_FOUND: i64 = -32601
+priv const INVALID_PARAMS: i64 = -32602
+/// ContentModified: rust-analyzer's answer while it is still loading the project.
+priv const CONTENT_MODIFIED: i64 = -32801
+priv const WAKE_TOKEN: u64 = 0
+priv const READ_CHUNK: u64 = 64 * 1024
+
+/// One go-to-definition through a language server, everything the service needs to start it.
+pub struct Ask {
+    pub server: str
+    /// Resolved executable; never looked up again.
+    pub command: str
+    pub args: Vec<str> = []
+    pub probe_program: str
+    pub probe_args: Vec<str> = []
+    /// Substring the probe's output must contain; empty accepts any success.
+    pub probe_expect: str = ""
+    /// Canonical workspace root of the server.
+    pub root: str
+    /// Absolute path of the document.
+    pub file: str
+    pub language_id: str
+    pub text: str
+    /// 0-based line and UTF-16 character.
+    pub line: u32
+    pub character: u32
+    /// The complete environment, `KEY=value`.
+    pub env: Vec<str> = []
+    /// JSON text.
+    pub initialization_options: str = "{}"
+    /// JSON text answering `workspace/configuration`.
+    pub settings: str = "{}"
+    pub max_servers: u64 = 4
+    /// 0 never stops an idle server.
+    pub idle_ns: u64 = 0
+    pub definition_timeout_ns: u64 = 2_000_000_000
+    pub initialize_timeout_ns: u64 = 120_000_000_000
+    /// `std.perf.now_ns()` past which the lookup no longer waits.
+    pub deadline: u64
+}
+
+/// Places, or why there are none.
+pub struct Answer {
+    pub locations: Vec<Location> = []
+    pub note: Option<str> = .None
+}
+
+pub enum Command {
+    Ask(Ask, std.sync.Sink<Answer>)
+    Stop
+}
+
+/// The service, held by whoever started it; `stop` shuts every server down and joins the thread.
+pub linear struct Service {
+    pub commands: std.sync.Channel<Command>
+    /// Held for the service's life: the channel closes when its last `Sink` is released.
+    pub sink: std.sync.Sink<Command>
+    pub waker: std.sys.Waker
+    priv thread: std.sys.Thread<()>
+}
+
+pub fn Service.start() -> Service needs { std.sys.Threads, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, LspSys } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    let waker = poll.waker(std.sys.Token { raw: WAKE_TOKEN })?
+    let commands: std.sync.Channel<Command> = std.sync.Channel.unbounded()
+    let rx = commands.with_receiver { r => r.share() }
+    // The live environment service is not shareable across threads; the probes see it as it was.
+    let env = std.sys.EnvMap.from_entries_in(std.sys.EnvMap.empty().case_mode(), std.sys.Env.vars_bytes()) ?? std.sys.EnvMap.empty()
+    let spawned = std.sys.Thread.spawn((rx, poll, env), { move args => {
+        let (rx, poll, env) = move args
+        service_main(move rx, move poll, move env)
+    } })
+    match move spawned {
+        .Ok(thread) => {
+            let sink = commands.sink()
+            Service { commands, sink, waker, thread }
+        }
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            let (rx, poll, _) = move arg
+            std.sync.Receiver.release(move rx)
+            let _ = try std.sys.Poll.close(mut poll)
+            std.sys.Waker.release(move waker)
+            std.sync.Channel.close_drain(move commands) { move c => drop_command(move c) }
+            fail error
+        }
+    }
+}
+
+/// Every server is asked to shut down and then killed; blocks a few seconds at most.
+pub fn Service.stop(move s: Service) {
+    let Service { commands, sink, waker, thread } = move s
+    if sink.send(.Stop) is .Err(e) { drop_command(send_error_item(move e)) }
+    std.sync.Sink.release(move sink)
+    waker.wake()
+    std.sys.Thread.join(move thread)
+    std.sync.Channel.close_drain(move commands) { move c => drop_command(move c) }
+    std.sys.Waker.release(move waker)
+}
+
+priv fn drop_command(move c: Command) {
+    match move c {
+        .Ask(_, reply) => std.sync.Sink.release(move reply)
+        .Stop => {}
+    }
+}
+
+/// Asks the service and waits for its answer, never past `ask.deadline` by more than a moment.
+pub fn ask(commands: view std.sync.Sink<Command>, waker: view std.sys.Waker, move a: Ask) -> Answer {
+    let reply: std.sync.Channel<Answer> = std.sync.Channel.new(1)
+    let deadline = a.deadline
+    match commands.send(.Ask(move a, reply.sink())) {
+        .Ok(_) => {}
+        .Err(e) => {
+            drop_command(send_error_item(move e))
+            std.sync.Channel.release(move reply)
+            return Answer { note: .Some("language servers are unavailable") }
+        }
+    }
+    waker.wake()
+    let now = std.perf.now_ns()
+    // The service answers by the deadline itself; the slack covers its turn finishing.
+    let wait = (if deadline > now { deadline - now } else { 0 }) + 500_000_000
+    let answer = match reply.recv_timeout(wait) {
+        .Ok(a) => a
+        .Err(_) => Answer { note: .Some("language servers did not answer in time") }
+    }
+    std.sync.Channel.release(move reply)
+    answer
+}
+
+priv fn send_error_item<T: ?Discard + std.Portable>(move e: std.sync.SendError<T>) -> T {
+    match move e {
+        .Full { item } => item
+        .Closed { item } => item
+    }
+}
+
+priv struct Doc {
+    priv path: str
+    priv version: i64
+    priv fingerprint: u64
+}
+
+/// How a server being stopped gets there.
+@derive(Copy, Eq)
+priv enum Stopping {
+    No
+    /// `shutdown` sent with this id; `exit` follows its answer or the deadline.
+    Shutdown(i64)
+    /// `exit` sent; the group is terminated at the deadline.
+    Exit
+    /// SIGTERM sent; SIGKILL at the deadline.
+    Term
+    /// SIGKILL sent; reaped as soon as it can be.
+    Killed
+}
+
+priv struct Proc {
+    priv id: u64
+    priv server: str
+    priv root: str
+    priv pid: i32
+    priv stdin: i32
+    priv stdout: i32
+    priv stderr: i32
+    priv decoder: FrameDecoder
+    priv out: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv writing: bool = false
+    priv stalled_since: u64 = 0
+    priv state: State = State {}
+    priv init_id: i64 = 1
+    priv init_deadline: u64
+    priv next_id: i64 = 2
+    priv docs: Vec<Doc> = []
+    priv last_used: u64
+    priv history: CrashHistory
+    priv stderr_tail: Vec<u8> = []
+    priv settings: std.json.Value = std.json.Value.Null
+    priv reaped: Option<i32> = .None
+    priv stopping: Stopping = .No
+    priv stop_deadline: u64 = 0
+}
+
+priv enum Phase {
+    /// Waiting for the server to finish starting, until this instant.
+    Ready(u64)
+    /// `textDocument/definition` sent with this id, answered by this instant.
+    Sent(i64, u64)
+}
+
+priv linear struct Waiter {
+    priv proc_id: u64
+    priv phase: Phase
+    priv ask: Ask
+    priv reply: std.sync.Sink<Answer>
+}
+
+priv struct Crashed {
+    priv server: str
+    priv root: str
+    priv history: CrashHistory
+    priv retry_at: Option<u64>
+    priv reason: str
+}
+
+priv struct Probed {
+    priv program: str
+    priv len: u64
+    priv modified: i64
+    priv result: Option<str>
+    priv checked_at: u64
+}
+
+priv struct Service.State {
+    priv procs: Vec<Proc> = []
+    /// Servers on their way out, no longer found by lookups.
+    priv leaving: Vec<Proc> = []
+    priv crashed: Vec<Crashed> = []
+    priv probes: Vec<Probed> = []
+    priv next_proc: u64 = 1
+    priv idle_ns: u64 = 0
+    priv stopping: bool = false
+}
+
+priv fn service_main(move rx: std.sync.Receiver<Command>, move poll: std.sys.Poller, move env: std.sys.EnvMap) needs { std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Clock, LspSys } {
+    provide { std.sys.Env.Fixed(move env) } { service_loop(move rx, move poll) }
+}
+
+priv fn service_loop(move rx: std.sync.Receiver<Command>, move poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, LspSys } {
+    let s = Service.State {}
+    let waiters: Vec<Waiter> = Vec.new_linear()
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(64)
+    loop {
+        loop {
+            let next: Option<Command> = match rx.try_recv() { .Ok(c) => .Some(c), .Err(_) => .None }
+            let .Some(c) = move next else { break }
+            match move c {
+                .Ask(a, reply) => s.on_ask(mut poll, mut waiters, move a, move reply)
+                .Stop => s.begin_stop(mut poll, mut waiters)
+            }
+        }
+        s.on_time(mut poll, mut waiters)
+        if s.stopping && s.procs.is_empty() && s.leaving.is_empty() { break }
+        let timeout = s.next_deadline(waiters)
+        events.clear()
+        let _ = try std.sys.Poll.wait(mut poll, mut events, timeout)
+        for ev in events {
+            if ev.token.raw == WAKE_TOKEN { continue }
+            s.on_event(mut poll, mut waiters, ev)
+        }
+    }
+    waiters.drain_with { move w => answer(move w, Answer { note: .Some("the daemon is shutting down") }) }
+    std.sync.Receiver.release(move rx)
+    let _ = try std.sys.Poll.close(mut poll)
+}
+
+priv fn answer(move w: Waiter, move a: Answer) {
+    let Waiter { reply, .. } = move w
+    let _ = reply.try_send(move a)
+    std.sync.Sink.release(move reply)
+}
+
+priv fn note(text: str) -> Answer { Answer { note: .Some(text.clone()) } }
+
+priv fn Service.State.find(s: Service.State, server: str, root: str) -> Option<u64> {
+    for i in 0..s.procs.len() { if s.procs[i].server == server && s.procs[i].root == root { return .Some(i) } }
+    .None
+}
+
+priv fn Service.State.index_of(s: Service.State, id: u64) -> Option<u64> {
+    for i in 0..s.procs.len() { if s.procs[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn Service.State.on_ask(mut s: Service.State, mut poll: std.sys.Poller, mut waiters: Vec<Waiter>, move a: Ask, move reply: std.sync.Sink<Answer>) needs { std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, LspSys } {
+    let now = std.perf.now_ns()
+    s.idle_ns = a.idle_ns
+    let w = Waiter { proc_id: 0, phase: .Ready(std.num.min(now + FIRST_ANSWER_WAIT_NS, a.deadline)), ask: a.clone(), reply }
+    if s.stopping { answer(move w, note("the daemon is shutting down")); return }
+    let proc_id = match s.ensure(mut poll, a, now) {
+        .Ok(id) => id
+        .Err(why) => { answer(move w, note(why)); return }
+    }
+    let Waiter { phase, ask, reply: sink, .. } = move w
+    waiters.push_linear(Waiter { proc_id, phase, ask, reply: sink })
+    s.settle(mut poll, mut waiters)
+}
+
+/// The running server for the ask, started when allowed; `Err` is the note the editor shows while
+/// the other providers answer.
+priv fn Service.State.ensure(mut s: Service.State, mut poll: std.sys.Poller, a: Ask, now: u64) -> Result<u64, str> needs { std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, LspSys } {
+    let history = CrashHistory {}
+    if s.find(a.server, a.root) is .Some(i) {
+        let exited = s.procs[i].state.exited.clone()
+        if exited is .Some(reason) {
+            let gone = s.procs.remove(i) catch { NotFound => return .Err("${a.server} is unavailable") }
+            let h = gone.history.clone()
+            h.record(now)
+            let retry_at: Option<u64> = match h.next_delay(now) { .Some(d) => .Some(now + d), .None => .None }
+            let text = if retry_at.is_some() { "${a.server} stopped ($reason); restarting soon" } else { "${a.server} keeps crashing: $reason" }
+            s.crashed.push(Crashed { server: a.server.clone(), root: a.root.clone(), history: h, retry_at, reason: reason.clone() })
+            s.release(mut poll, gone)
+            return .Err(text)
+        }
+        return .Ok(s.procs[i].id)
+    }
+    for i in 0..s.crashed.len() {
+        if s.crashed[i].server != a.server || s.crashed[i].root != a.root { continue }
+        let c = s.crashed[i].clone()
+        match c.retry_at {
+            .Some(at) => if at > now { return .Err("${a.server} crashed; restarting soon") }
+            .None => return .Err("${a.server} keeps crashing: ${c.reason}")
+        }
+        history = c.history
+        let _ = try s.crashed.remove(i)
+        break
+    }
+    let p = s.start(mut poll, a, now, history)?
+    let id = p.id
+    s.procs.push(p)
+    s.evict_over_budget(mut poll, id, a.max_servers)
+    .Ok(id)
+}
+
+/// The least recently used servers past `max_servers`, never `keep`, are stopped.
+priv fn Service.State.evict_over_budget(mut s: Service.State, mut poll: std.sys.Poller, keep: u64, max_servers: u64) needs { std.sys.Poll, LspSys } {
+    let budget = std.num.max(max_servers, 1)
+    while s.procs.len() > budget {
+        let oldest: Option<u64> = .None
+        let used = std.u64.MAX
+        for i in 0..s.procs.len() {
+            if s.procs[i].id != keep && s.procs[i].last_used < used { used = s.procs[i].last_used; oldest = .Some(i) }
+        }
+        let .Some(i) = oldest else { break }
+        let p = s.procs.remove(i) catch { NotFound => break }
+        s.leave(mut poll, p)
+    }
+}
+
+priv fn Service.State.start(mut s: Service.State, mut poll: std.sys.Poller, a: Ask, now: u64, move history: CrashHistory) -> Result<Proc, str> needs { std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, LspSys } {
+    if (s.probe(a, now)) is .Some(why) { return .Err(why) }
+    let argv = std.bytes.Bytes.new()
+    argv.push_bytes(std.bytes.of_str(a.command).view_of())
+    argv.push_byte(0)
+    for arg in a.args {
+        argv.push_bytes(std.bytes.of_str(arg).view_of())
+        argv.push_byte(0)
+    }
+    let envp = std.bytes.Bytes.new()
+    for e in a.env {
+        envp.push_bytes(std.bytes.of_str(e).view_of())
+        envp.push_byte(0)
+    }
+    let cwd = std.bytes.of_str(a.root)
+    cwd.push(0)
+    let fds: [i32; 3] = [-1, -1, -1]
+    let pid = LspSys.spawn(argv.view_of(), envp.view_of(), cwd.view_of(), mut fds)
+    if pid <= 0 { return .Err("${a.server}: cannot start language server: ${std.sys.io_of(0 - pid, a.command).kind.message()}") }
+    let id = s.next_proc
+    s.next_proc += 1
+    let settings = std.json.Value.parse(a.settings) ?? std.json.Value.Null
+    let p = Proc {
+        id, server: a.server.clone(), root: a.root.clone(), pid, stdin: fds[0], stdout: fds[1], stderr: fds[2]
+        decoder: FrameDecoder.new(MAX_MESSAGE_BYTES), init_deadline: now + std.num.max(a.initialize_timeout_ns, 1_000_000_000)
+        last_used: now, history, settings
+    }
+    let _ = try std.sys.Poll.register(mut poll, p.stdout, std.sys.Token { raw: id * 4 + 1 }, std.sys.Interest.of(.Readable))
+    let _ = try std.sys.Poll.register(mut poll, p.stderr, std.sys.Token { raw: id * 4 + 2 }, std.sys.Interest.of(.Readable))
+    let name = std.path.file_name(a.root) ?? a.root.clone()
+    let uri = path_to_uri(a.root)
+    let options = if (try std.json.Value.parse(a.initialization_options)) is .Ok(_) { a.initialization_options.clone() } else { "null" }
+    let params = "{\"processId\":${std.sys.Process.pid()},\"clientInfo\":{\"name\":\"forge-node\"},\"rootPath\":${q(a.root)},\"rootUri\":${q(uri)},\"workspaceFolders\":[{\"uri\":${q(uri)},\"name\":${q(name)}}],\"initializationOptions\":$options,\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-16\"]},\"textDocument\":{\"definition\":{\"dynamicRegistration\":false,\"linkSupport\":true},\"synchronization\":{\"dynamicRegistration\":false,\"didSave\":true}},\"window\":{\"workDoneProgress\":true},\"workspace\":{\"configuration\":true,\"workspaceFolders\":true},\"experimental\":{\"serverStatusNotification\":true}},\"trace\":\"off\"}"
+    p.queue(mut poll, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":$params}")
+    .Ok(p)
+}
+
+/// The server's version probe, once per binary and again only when the binary changes on disk.
+/// No server launches unprobed.
+priv fn Service.State.probe(mut s: Service.State, a: Ask, now: u64) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let st = match (try std.sys.Fs.stat(a.probe_program)) {
+        .Ok(st) => st
+        .Err(e) => return .Some("${a.probe_program}: ${e.kind.message()}")
+    }
+    for p in s.probes {
+        if p.program == a.probe_program && p.len == st.len && p.modified == st.modified.ns {
+            if p.result.is_none() || now - p.checked_at < PROBE_FAILURE_TTL_NS { return p.result.clone() }
+        }
+    }
+    let cmd = std.sys.command(a.probe_program)
+    for arg in a.probe_args { std.sys.arg(mut cmd, arg) }
+    cmd.env = .Some(a.env.clone())
+    std.sys.timeout(mut cmd, PROBE_TIMEOUT_NS)
+    let result: Option<str> = match (try std.sys.Process.run_status(cmd)) {
+        .Ok(out) => {
+            if !(out.status is .Code { code: 0 }) || out.timed_out { .Some("${a.server} failed its version probe") }
+            else if out.stdout.contains(a.probe_expect) { .None }
+            else { .Some("${a.probe_program} did not identify itself as ${a.server}") }
+        }
+        .Err(_) => .Some("${a.server} failed its version probe")
+    }
+    let kept: Vec<Probed> = []
+    for p in s.probes { if p.program != a.probe_program { kept.push(p.clone()) } }
+    kept.push(Probed { program: a.probe_program.clone(), len: st.len, modified: st.modified.ns, result: result.clone(), checked_at: now })
+    s.probes = kept
+    result
+}
+
+priv fn q(text: str) -> str { std.json.encode(text) }
+
+priv fn Proc.queue(mut p: Proc, mut poll: std.sys.Poller, message: str) needs { std.sys.Poll, LspSys } {
+    if p.state.exited.is_some() { return }
+    p.out.push_bytes(encode(message).view_of())
+    p.flush(mut poll)
+}
+
+priv fn Proc.flush(mut p: Proc, mut poll: std.sys.Poller) needs { std.sys.Poll, LspSys } {
+    while p.out.len() > 0 {
+        let n = LspSys.write(p.stdin, p.out.view_of())
+        if n > 0 {
+            let rest = p.out.view_of()[n.to_u64()..].to_vec()
+            p.out = std.bytes.Bytes.new()
+            p.out.push_bytes(rest.view_of())
+            p.stalled_since = 0
+            continue
+        }
+        if n == 0 - std.os.EAGAIN.to_i64() {
+            if p.stalled_since == 0 { p.stalled_since = std.perf.now_ns() }
+            if !p.writing {
+                let _ = try std.sys.Poll.register(mut poll, p.stdin, std.sys.Token { raw: p.id * 4 + 3 }, std.sys.Interest.of(.Writable))
+                p.writing = true
+            }
+            return
+        }
+        // A server that cannot be written to is useless; killing it lets its output end report
+        // the real exit status rather than a broken pipe.
+        p.out = std.bytes.Bytes.new()
+        LspSys.signal(p.pid, SIGKILL, true)
+        break
+    }
+    if p.writing {
+        let _ = try std.sys.Poll.deregister(mut poll, p.stdin)
+        p.writing = false
+    }
+}
+
+priv fn Service.State.on_event(mut s: Service.State, mut poll: std.sys.Poller, mut waiters: Vec<Waiter>, ev: std.sys.PollEvent) needs { std.sys.Poll, std.sys.Clock, LspSys } {
+    let id = ev.token.raw / 4
+    let role = ev.token.raw % 4
+    let .Some(i) = s.index_of(id) else {
+        s.on_leaving_event(mut poll, id, role)
+        return
+    }
+    let p = s.procs[i].clone()
+    match role {
+        1 => p.read_output(mut poll, mut waiters)
+        2 => p.read_stderr(mut poll)
+        _ => p.flush(mut poll)
+    }
+    s.procs[i] = p
+    s.settle(mut poll, mut waiters)
+}
+
+priv fn Service.State.on_leaving_event(mut s: Service.State, mut poll: std.sys.Poller, id: u64, role: u64) needs { std.sys.Poll, std.sys.Clock, LspSys } {
+    for i in 0..s.leaving.len() {
+        if s.leaving[i].id != id { continue }
+        let p = s.leaving[i].clone()
+        let none: Vec<Waiter> = Vec.new_linear()
+        match role {
+            1 => p.read_output(mut poll, mut none)
+            2 => p.read_stderr(mut poll)
+            _ => p.flush(mut poll)
+        }
+        if p.state.exited.is_some() && p.stopping == .Shutdown(0) { p.stopping = .Exit }
+        s.leaving[i] = p
+        none.drain_with { move w => answer(move w, Answer {}) }
+        return
+    }
+}
+
+priv fn Proc.read_stderr(mut p: Proc, mut poll: std.sys.Poller) needs { std.sys.Poll, LspSys } {
+    let buf: [u8; 4096] = [0u8; 4096]
+    loop {
+        let n = LspSys.read(p.stderr, mut buf)
+        if n > 0 {
+            for b in buf[..n.to_u64()] { p.stderr_tail.push(b) }
+            if p.stderr_tail.len() > STDERR_RING_BYTES {
+                p.stderr_tail = p.stderr_tail.view_of()[p.stderr_tail.len() - STDERR_RING_BYTES..].to_vec()
+            }
+            continue
+        }
+        if n == 0 - std.os.EAGAIN.to_i64() { return }
+        let _ = try std.sys.Poll.deregister(mut poll, p.stderr)
+        LspSys.close(p.stderr)
+        p.stderr = -1
+        return
+    }
+}
+
+priv fn Proc.read_output(mut p: Proc, mut poll: std.sys.Poller, mut waiters: Vec<Waiter>) needs { std.sys.Poll, std.sys.Clock, LspSys } {
+    let buf: Vec<u8> = Vec.filled(READ_CHUNK, 0u8)
+    let ended = false
+    loop {
+        let n = LspSys.read(p.stdout, mut buf)
+        if n > 0 {
+            p.decoder.push(buf.view_of()[..n.to_u64()])
+            continue
+        }
+        if n == 0 - std.os.EAGAIN.to_i64() { break }
+        ended = true
+        break
+    }
+    loop {
+        let frame = match (try p.decoder.next(ended)) {
+            .Ok(.Some(f)) => f
+            .Ok(.None) => break
+            .Err(e) => {
+                p.fail(mut poll, "unreadable server output: ${e.text()}")
+                break
+            }
+        }
+        match frame {
+            .Message(body) => {
+                if (try std.json.Value.parse_bytes(body.view_of())) is .Ok(message) { p.dispatch(mut poll, mut waiters, message) }
+            }
+            .Oversized { len, prefix } => if response_id_hint(prefix.view_of()) is .Some(rid) {
+                p.respond_error(mut waiters, rid, "response of $len bytes exceeds the $MAX_MESSAGE_BYTES-byte limit")
+            }
+        }
+    }
+    if ended { p.on_output_end(mut poll) }
+}
+
+priv fn Proc.on_output_end(mut p: Proc, mut poll: std.sys.Poller) needs { std.sys.Poll, LspSys } {
+    if p.stdout >= 0 {
+        let _ = try std.sys.Poll.deregister(mut poll, p.stdout)
+        LspSys.close(p.stdout)
+        p.stdout = -1
+    }
+    if p.stderr >= 0 { p.read_stderr(mut poll) }
+    let status = LspSys.reap(p.pid)
+    if status >= 0 { p.reaped = .Some(status) }
+    let reason = match p.reaped {
+        .Some(code) => "${p.server} exited (${exit_text(code)})"
+        .None => "${p.server} closed its output"
+    }
+    let tail = p.stderr_text(EXIT_STDERR_BYTES).trim()
+    if !tail.is_empty() { reason = "$reason; stderr: $tail" }
+    p.mark_exited(mut poll, reason)
+}
+
+priv fn exit_text(code: i32) -> str { if code >= 128 { "signal ${code - 128}" } else { "exit status: $code" } }
+
+priv fn Proc.stderr_text(p: Proc, max: u64) -> str {
+    let from = if p.stderr_tail.len() > max { p.stderr_tail.len() - max } else { 0 }
+    std.text.from_utf8_lossy(p.stderr_tail.view_of()[from..])
+}
+
+/// The first reason wins; stdin closes, so nothing more is sent.
+priv fn Proc.mark_exited(mut p: Proc, mut poll: std.sys.Poller, reason: str) needs { std.sys.Poll, LspSys } {
+    if p.state.exited.is_none() { p.state.exited = .Some(reason.clone()) }
+    if p.writing {
+        let _ = try std.sys.Poll.deregister(mut poll, p.stdin)
+        p.writing = false
+    }
+    if p.stdin >= 0 {
+        LspSys.close(p.stdin)
+        p.stdin = -1
+    }
+    p.out = std.bytes.Bytes.new()
+}
+
+/// Give up on the server: marked exited and its group killed, which ends its output and lets it
+/// be reaped.
+priv fn Proc.fail(mut p: Proc, mut poll: std.sys.Poller, reason: str) needs { std.sys.Poll, LspSys } {
+    p.mark_exited(mut poll, reason)
+    LspSys.signal(p.pid, SIGKILL, p.reaped.is_none())
+}
+
+priv fn Proc.dispatch(mut p: Proc, mut poll: std.sys.Poller, mut waiters: Vec<Waiter>, message: std.json.Value) needs { std.sys.Poll, LspSys } {
+    let method: Option<str> = match field(message, "method") { .Some(m) => m.as_str(), .None => .None }
+    let id = field(message, "id")
+    let params = field(message, "params") ?? std.json.Value.Null
+    match (method, id) {
+        (.Some(m), .Some(rid)) => p.answer_request(mut poll, m, rid, params)
+        (.Some(m), .None) => match m {
+            "$/progress" => p.state.apply_progress(params)
+            "experimental/serverStatus" => p.state.apply_server_status(params)
+            _ => {}
+        }
+        (.None, .Some(rid)) => {
+            let .Some(n) = rid.as_i64() else { return }
+            if n == p.init_id && !p.state.initialized && p.state.exited.is_none() {
+                p.on_initialized(mut poll, message)
+                return
+            }
+            if p.stopping == .Shutdown(n) {
+                p.queue(mut poll, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")
+                p.stopping = .Exit
+                p.stop_deadline = std.perf.now_ns() + SHUTDOWN_GRACE_NS
+                return
+            }
+            p.respond(mut waiters, n, message)
+        }
+        (.None, .None) => {}
+    }
+}
+
+priv fn Proc.on_initialized(mut p: Proc, mut poll: std.sys.Poller, message: std.json.Value) needs { std.sys.Poll, LspSys } {
+    if field(message, "error") is .Some(e) {
+        let text = match field(e, "message") { .Some(m) => m.as_str() ?? "", .None => "" }
+        p.fail(mut poll, "initialize failed: language server error: ${clip(text, MAX_LOG_BYTES)}")
+        return
+    }
+    let encoding = match field(message, "result") {
+        .Some(r) => match field(r, "capabilities") { .Some(c) => field(c, "positionEncoding"), .None => Option<std.json.Value>.None }
+        .None => Option<std.json.Value>.None
+    }
+    if encoding is .Some(enc) && enc.as_str() is .Some(text) && text != "utf-16" {
+        p.fail(mut poll, "server requires position encoding \"${clip(text, MAX_LOG_BYTES)}\"; only utf-16 is spoken")
+        return
+    }
+    p.queue(mut poll, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
+    p.state.initialized = true
+}
+
+/// Every server request is answered: a server that waits on an unanswered one can stall its whole
+/// queue.
+priv fn Proc.answer_request(mut p: Proc, mut poll: std.sys.Poller, method: str, id: std.json.Value, params: std.json.Value) needs { std.sys.Poll, LspSys } {
+    let name = std.path.file_name(p.root) ?? p.root.clone()
+    let result: Result<str, (i64, str)> = match method {
+        "workspace/configuration" => p.configuration(params)
+        "client/registerCapability" | "client/unregisterCapability" | "window/workDoneProgress/create" | "window/showMessageRequest" => .Ok("null")
+        "workspace/applyEdit" => .Ok("{\"applied\":false}")
+        "workspace/workspaceFolders" => .Ok("[{\"uri\":${q(path_to_uri(p.root))},\"name\":${q(name)}}]")
+        _ => if method.ends_with("/refresh") { .Ok("null") } else { .Err((METHOD_NOT_FOUND, "method not found: ${clip(method, MAX_LOG_BYTES)}")) }
+    }
+    let message = match result {
+        .Ok(r) => "{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},\"result\":$r}"
+        .Err((code, text)) => "{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},\"error\":{\"code\":$code,\"message\":${q(text)}}}"
+    }
+    p.queue(mut poll, message)
+}
+
+priv fn Proc.configuration(p: Proc, params: std.json.Value) -> Result<str, (i64, str)> {
+    let items = field(params, "items") ?? std.json.Value.Null
+    if items.len() > MAX_CONFIGURATION_ITEMS { return .Err((INVALID_PARAMS, "too many configuration items")) }
+    let answers: Vec<str> = []
+    for i in 0..items.len() {
+        let item = items.at(i) ?? std.json.Value.Null
+        let section: Option<str> = match field(item, "section") { .Some(v) => v.as_str(), .None => .None }
+        answers.push(settings_section(p.settings, section).encode())
+    }
+    .Ok("[${std.text.join(answers, ",")}]")
+}
+
+/// A `workspace/configuration` section: the settings tree for none, a literal key, then a dotted
+/// path, and `null` when missing.
+pub fn settings_section(settings: std.json.Value, section: Option<str>) -> std.json.Value {
+    let .Some(name) = section else { return settings.clone() }
+    if name.is_empty() { return settings.clone() }
+    if field(settings, name) is .Some(v) { return v }
+    let at = settings.clone()
+    for key in std.text.split(name, ".") {
+        let .Some(next) = field(at, key) else { return std.json.Value.Null }
+        at = next
+    }
+    at
+}
+
+priv fn Proc.respond(mut p: Proc, mut waiters: Vec<Waiter>, id: i64, message: std.json.Value) {
+    for i in 0..waiters.len_linear() {
+        let view = waiters.view_linear()
+        if view[i].proc_id != p.id || !(view[i].phase is .Sent(_, _)) { continue }
+        let .Sent(sent, _) = view[i].phase else { continue }
+        if sent != id { continue }
+        let w = waiters.swap_remove(i) catch { NotFound => return }
+        let server = w.ask.server.clone()
+        let reply = if field(message, "error") is .Some(e) {
+            let code = match field(e, "code") { .Some(c) => c.as_i64() ?? 0, .None => 0 }
+            if code == CONTENT_MODIFIED { note("$server is still loading") } else { Answer {} }
+        } else {
+            Answer { locations: definition_locations(field(message, "result") ?? std.json.Value.Null) }
+        }
+        answer(move w, reply)
+        return
+    }
+}
+
+priv fn Proc.respond_error(mut p: Proc, mut waiters: Vec<Waiter>, id: i64, why: str) {
+    for i in 0..waiters.len_linear() {
+        let view = waiters.view_linear()
+        if view[i].proc_id != p.id { continue }
+        let .Sent(sent, _) = view[i].phase else { continue }
+        if sent != id { continue }
+        let w = waiters.swap_remove(i) catch { NotFound => return }
+        answer(move w, Answer {})
+        return
+    }
+}
+
+/// Moves every waiter whose server is ready on to its request, and answers those that cannot be.
+priv fn Service.State.settle(mut s: Service.State, mut poll: std.sys.Poller, mut waiters: Vec<Waiter>) needs { std.sys.Poll, LspSys } {
+    let now = std.perf.now_ns()
+    let i: u64 = 0
+    while i < waiters.len_linear() {
+        let view = waiters.view_linear()
+        let proc_id = view[i].proc_id
+        let phase = view[i].phase.clone()
+        let .Some(at) = s.index_of(proc_id) else {
+            let w = waiters.swap_remove(i) catch { NotFound => break }
+            answer(move w, Answer {})
+            continue
+        }
+        let status = s.procs[at].state.status()
+        let server = s.procs[at].server.clone()
+        match phase {
+            .Ready(until) => match status {
+                .Ready => {
+                    let w = waiters.swap_remove(i) catch { NotFound => break }
+                    let Waiter { ask, reply, .. } = move w
+                    let p = s.procs[at].clone()
+                    p.last_used = now
+                    p.sync(mut poll, ask)
+                    let rid = p.next_id
+                    p.next_id += 1
+                    let params = "{\"textDocument\":{\"uri\":${q(path_to_uri(ask.file))}},\"position\":{\"line\":${ask.line},\"character\":${ask.character}}}"
+                    p.queue(mut poll, "{\"jsonrpc\":\"2.0\",\"id\":$rid,\"method\":\"textDocument/definition\",\"params\":$params}")
+                    s.procs[at] = p
+                    let deadline = std.num.min(now + ask.definition_timeout_ns, ask.deadline)
+                    waiters.push_linear(Waiter { proc_id, phase: .Sent(rid, deadline), ask, reply })
+                    continue
+                }
+                .Exited { reason } => {
+                    let w = waiters.swap_remove(i) catch { NotFound => break }
+                    answer(move w, note("$server stopped: $reason"))
+                    continue
+                }
+                .Starting => if now >= until {
+                    let w = waiters.swap_remove(i) catch { NotFound => break }
+                    answer(move w, note("$server is starting"))
+                    continue
+                }
+                .Indexing { title, percentage } => if now >= until {
+                    let w = waiters.swap_remove(i) catch { NotFound => break }
+                    let progress = match percentage { .Some(pc) => " $pc%", .None => "" }
+                    answer(move w, note("$server is indexing ($title$progress)"))
+                    continue
+                }
+            }
+            .Sent(rid, deadline) => {
+                if status is .Exited { .. } {
+                    let w = waiters.swap_remove(i) catch { NotFound => break }
+                    answer(move w, Answer {})
+                    continue
+                }
+                if now >= deadline {
+                    let w = waiters.swap_remove(i) catch { NotFound => break }
+                    let p = s.procs[at].clone()
+                    p.queue(mut poll, "{\"jsonrpc\":\"2.0\",\"method\":\"$$/cancelRequest\",\"params\":{\"id\":$rid}}")
+                    s.procs[at] = p
+                    answer(move w, note("$server did not answer in time"))
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+/// FNV-1a over the bytes: whether the server already holds this text.
+@overflow(wrap)
+priv fn fingerprint(text: str) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for b in std.bytes.of_str(text) { h = (h ^ b.to_u64()) * 0x100000001b3 }
+    h
+}
+
+/// Opens the document in the server, or sends its new text when it changed.
+priv fn Proc.sync(mut p: Proc, mut poll: std.sys.Poller, a: Ask) needs { std.sys.Poll, LspSys } {
+    let print = fingerprint(a.text)
+    let uri = q(path_to_uri(a.file))
+    for i in 0..p.docs.len() {
+        if p.docs[i].path != a.file { continue }
+        let d = p.docs.remove(i) catch { NotFound => return }
+        if d.fingerprint != print {
+            d.version += 1
+            d.fingerprint = print
+            p.queue(mut poll, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":$uri,\"version\":${d.version}},\"contentChanges\":[{\"text\":${q(a.text)}}]}}")
+        }
+        p.docs.push(d)
+        return
+    }
+    if p.docs.len() >= MAX_OPEN_DOCUMENTS {
+        let oldest = p.docs.remove(0) catch { NotFound => return }
+        p.queue(mut poll, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":${q(path_to_uri(oldest.path))}}}}")
+    }
+    p.queue(mut poll, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":$uri,\"languageId\":${q(a.language_id)},\"version\":1,\"text\":${q(a.text)}}}}")
+    p.docs.push(Doc { path: a.file.clone(), version: 1, fingerprint: print })
+}
+
+/// Deadlines that pass without an event: initialize, requests, idle servers and ones leaving.
+priv fn Service.State.on_time(mut s: Service.State, mut poll: std.sys.Poller, mut waiters: Vec<Waiter>) needs { std.sys.Poll, std.sys.Clock, LspSys } {
+    let now = std.perf.now_ns()
+    for i in 0..s.procs.len() {
+        let p = s.procs[i].clone()
+        if !p.state.initialized && p.state.exited.is_none() && now >= p.init_deadline {
+            p.fail(mut poll, "initialize failed: language server request timed out")
+        }
+        if p.out.len() > 0 && p.stalled_since > 0 && now - p.stalled_since >= WRITER_STALL_NS {
+            p.fail(mut poll, "writer stalled: outgoing queue full for 5s")
+        }
+        if p.state.exited.is_some() && p.reaped.is_none() {
+            let status = LspSys.reap(p.pid)
+            if status >= 0 { p.reaped = .Some(status) }
+        }
+        s.procs[i] = p
+    }
+    if s.idle_ns > 0 {
+        let i: u64 = 0
+        while i < s.procs.len() {
+            let idle = now - s.procs[i].last_used >= s.idle_ns
+            let waited_on = for w in waiters.view_linear() { if w.proc_id == s.procs[i].id { break true } } else { false }
+            if idle && !waited_on && s.procs[i].state.exited.is_none() {
+                let p = s.procs.remove(i) catch { NotFound => break }
+                s.leave(mut poll, p)
+                continue
+            }
+            i += 1
+        }
+    }
+    s.settle(mut poll, mut waiters)
+    s.advance_leaving(mut poll, now)
+}
+
+/// Starts stopping a server that lookups no longer find: `shutdown`, then `exit`, then SIGTERM
+/// and SIGKILL to its group, each bounded.
+priv fn Service.State.leave(mut s: Service.State, mut poll: std.sys.Poller, move p: Proc) needs { std.sys.Poll, LspSys } {
+    let now = std.perf.now_ns()
+    if p.state.initialized && p.state.exited.is_none() {
+        let rid = p.next_id
+        p.next_id += 1
+        p.queue(mut poll, "{\"jsonrpc\":\"2.0\",\"id\":$rid,\"method\":\"shutdown\"}")
+        p.stopping = .Shutdown(rid)
+        p.stop_deadline = now + SHUTDOWN_GRACE_NS
+    } else {
+        LspSys.signal(p.pid, SIGTERM, p.reaped.is_none())
+        p.stopping = .Term
+        p.stop_deadline = now + TERM_GRACE_NS
+    }
+    s.leaving.push(p)
+}
+
+/// A server already exited and reaped, whose descriptors only need closing.
+priv fn Service.State.release(mut s: Service.State, mut poll: std.sys.Poller, move p: Proc) needs { std.sys.Poll, LspSys } {
+    p.stopping = .Killed
+    p.stop_deadline = std.perf.now_ns()
+    LspSys.signal(p.pid, SIGKILL, p.reaped.is_none())
+    s.leaving.push(p)
+    s.advance_leaving(mut poll, std.perf.now_ns())
+}
+
+priv fn Service.State.advance_leaving(mut s: Service.State, mut poll: std.sys.Poller, now: u64) needs { std.sys.Poll, LspSys } {
+    let i: u64 = 0
+    while i < s.leaving.len() {
+        let p = s.leaving[i].clone()
+        if p.reaped.is_none() {
+            let status = LspSys.reap(p.pid)
+            if status >= 0 { p.reaped = .Some(status) }
+        }
+        let group_gone = p.reaped.is_some() && !LspSys.group_alive(p.pid)
+        if group_gone || (p.reaped.is_some() && p.stopping == .Killed) {
+            close_all(mut poll, p)
+            let _ = try s.leaving.remove(i)
+            continue
+        }
+        if now >= p.stop_deadline {
+            match p.stopping {
+                .Shutdown(_) => {
+                    p.queue(mut poll, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")
+                    p.stopping = .Exit
+                    p.stop_deadline = now + SHUTDOWN_GRACE_NS
+                }
+                .Exit => {
+                    LspSys.signal(p.pid, SIGTERM, p.reaped.is_none())
+                    p.stopping = .Term
+                    p.stop_deadline = now + TERM_GRACE_NS
+                }
+                .Term | .No => {
+                    LspSys.signal(p.pid, SIGKILL, p.reaped.is_none())
+                    p.stopping = .Killed
+                    p.stop_deadline = now + TERM_GRACE_NS
+                }
+                .Killed => {
+                    // A leader that outlives SIGKILL's grace is retried, never abandoned unreaped.
+                    LspSys.signal(p.pid, SIGKILL, p.reaped.is_none())
+                    p.stop_deadline = now + TERM_GRACE_NS
+                }
+            }
+        }
+        s.leaving[i] = p
+        i += 1
+    }
+}
+
+priv fn close_all(mut poll: std.sys.Poller, p: Proc) needs { std.sys.Poll, LspSys } {
+    for fd in [p.stdout, p.stderr] {
+        if fd >= 0 {
+            let _ = try std.sys.Poll.deregister(mut poll, fd)
+            LspSys.close(fd)
+        }
+    }
+    if p.stdin >= 0 {
+        if p.writing { let _ = try std.sys.Poll.deregister(mut poll, p.stdin) }
+        LspSys.close(p.stdin)
+    }
+}
+
+priv fn Service.State.begin_stop(mut s: Service.State, mut poll: std.sys.Poller, mut waiters: Vec<Waiter>) needs { std.sys.Poll, LspSys } {
+    s.stopping = true
+    while !waiters.is_empty_linear() {
+        let w = waiters.pop_linear() catch { NotFound => break }
+        answer(move w, note("the daemon is shutting down"))
+    }
+    while !s.procs.is_empty() {
+        let p = s.procs.remove(0) catch { NotFound => break }
+        s.leave(mut poll, p)
+    }
+}
+
+/// How long the poller may sleep: until the nearest deadline any server or waiter has.
+priv fn Service.State.next_deadline(s: Service.State, waiters: view Vec<Waiter>) -> Option<u64> {
+    let now = std.perf.now_ns()
+    let nearest = std.u64.MAX
+    for p in s.procs {
+        if !p.state.initialized && p.state.exited.is_none() { nearest = std.num.min(nearest, p.init_deadline) }
+        if p.stalled_since > 0 { nearest = std.num.min(nearest, p.stalled_since + WRITER_STALL_NS) }
+        if p.state.exited.is_some() && p.reaped.is_none() { nearest = std.num.min(nearest, now + TERM_GRACE_NS / 10) }
+        if s.idle_ns > 0 { nearest = std.num.min(nearest, p.last_used + s.idle_ns) }
+    }
+    for p in s.leaving { nearest = std.num.min(nearest, p.stop_deadline) }
+    for w in waiters.view_linear() {
+        match w.phase {
+            .Ready(until) => nearest = std.num.min(nearest, until)
+            .Sent(_, deadline) => nearest = std.num.min(nearest, deadline)
+        }
+    }
+    if nearest == std.u64.MAX { return .None }
+    .Some(if nearest > now { nearest - now } else { 0 })
+}
+
+/// `ask` through the service's own channel.
+pub fn Service.ask(s: view Service, move a: Ask) -> Answer { ask(s.sink, s.waker, move a) }

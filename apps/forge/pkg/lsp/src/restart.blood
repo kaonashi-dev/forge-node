@@ -1,0 +1,30 @@
+/// Crash backoff: immediately, then 1 s, 2 s, …, and never again after three crashes within the
+/// window.
+namespace lsp
+
+pub const CRASH_WINDOW_NS: u64 = 5 * 60 * 1_000_000_000
+pub const GIVE_UP_AFTER: u64 = 3
+priv const MAX_DELAY_NS: u64 = 30 * 1_000_000_000
+
+pub struct CrashHistory {
+    priv crashes: Vec<u64> = []
+}
+
+pub fn CrashHistory.record(mut h: CrashHistory, now: u64) {
+    h.prune(now)
+    if h.crashes.len() == GIVE_UP_AFTER { let _ = try h.crashes.remove(0) }
+    h.crashes.push(now)
+}
+
+/// How long to wait before the next start; `None` once it should not restart.
+pub fn CrashHistory.next_delay(mut h: CrashHistory, now: u64) -> Option<u64> {
+    h.prune(now)
+    let recent = h.crashes.len()
+    if recent >= GIVE_UP_AFTER { return .None }
+    if recent == 0 { return .Some(0) }
+    .Some(std.num.min((1u64 << (recent - 1)) * 1_000_000_000, MAX_DELAY_NS))
+}
+
+priv fn CrashHistory.prune(mut h: CrashHistory, now: u64) {
+    while !h.crashes.is_empty() && now > h.crashes[0] && now - h.crashes[0] > CRASH_WINDOW_NS { let _ = try h.crashes.remove(0) }
+}

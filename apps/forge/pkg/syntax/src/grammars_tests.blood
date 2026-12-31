@@ -1,0 +1,22 @@
+namespace syntax
+
+test "every embedded query compiles" {
+    provide { Ts } {
+        for grammar in GRAMMARS {
+            let .Some(c) = compile(grammar) else { assert false; return }
+            assert c.name.to_u64() < c.names.len()
+            assert c.locals.is_some()
+            c.close()
+        }
+    }
+}
+
+test "every grammar the language table names is compiled in" {
+    let registry = files.Registry.builtin()
+    for language in registry.languages() {
+        if language.grammar is .Some(g) {
+            let known = for id in GRAMMARS { if id == g { break true } } else { false }
+            assert known
+        }
+    }
+}

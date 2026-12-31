@@ -1,0 +1,203 @@
+namespace lsp
+
+priv fn lx_frames(input: [u8], max: u64) -> Vec<Result<Option<Frame>, FrameError>> {
+    let d = FrameDecoder.new(max)
+    d.push(input)
+    let out: Vec<Result<Option<Frame>, FrameError>> = []
+    loop {
+        let got = try d.next(true)
+        let stop = !(got is .Ok(.Some(_)))
+        out.push(got)
+        if stop { return out }
+    }
+}
+
+priv fn lx_message(got: Result<Option<Frame>, FrameError>, body: str) -> bool {
+    match got { .Ok(.Some(.Message(b))) => b == std.bytes.of_str(body), _ => false }
+}
+
+priv fn lx_invalid(got: Result<Option<Frame>, FrameError>) -> bool { got is .Err(.InvalidData(_)) }
+
+priv fn lx_eof(got: Result<Option<Frame>, FrameError>) -> bool { got is .Err(.UnexpectedEof) }
+
+test "consecutive frames and a clean end" {
+    let input = encode("{\"a\":1}")
+    for b in std.bytes.of_str("content-length:2\nContent-Type: x\n\n{}") { input.push(b) }
+    let got = lx_frames(input.view_of(), 1024)
+    assert got.len() == 3
+    assert lx_message(got[0], "{\"a\":1}")
+    assert lx_message(got[1], "{}")
+    assert got[2] is .Ok(.None)
+}
+
+test "frames split across reads come out whole" {
+    let input = encode("{\"a\":1}")
+    let d = FrameDecoder.new(1024)
+    for b in input {
+        assert (try d.next(false)) is .Ok(.None)
+        d.push([b])
+    }
+    assert lx_message(try d.next(false), "{\"a\":1}")
+}
+
+test "an oversized body is skipped and the next frame still parses" {
+    let big = "{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":\"${std.text.repeat("x", 5000)}\"}"
+    let input = encode(big)
+    for b in encode("[]") { input.push(b) }
+    let got = lx_frames(input.view_of(), 100)
+    let .Ok(.Some(.Oversized { len, prefix })) = got[0] else { assert false; return }
+    assert len == big.len()
+    assert prefix.len() == HINT_PREFIX
+    assert response_id_hint(prefix.view_of()) == .Some(42)
+    assert lx_message(got[1], "[]")
+}
+
+test "a huge claimed length is never allocated" {
+    let got = lx_frames(std.bytes.of_str("Content-Length: 18446744073709551615\r\n\r\n{}").view_of(), 1024)
+    assert lx_eof(got[0])
+}
+
+test "malformed headers are errors" {
+    let long = "X-Pad: ${std.text.repeat("y", MAX_HEADER_LINE)}\r\n"
+    let many = std.text.repeat("X: y\r\n", 33)
+    for input in ["\r\n{}", "Content-Length: two\r\n\r\n", "garbage\r\n\r\n", long, many] {
+        assert lx_invalid(lx_frames(std.bytes.of_str(input).view_of(), 1024)[0])
+    }
+}
+
+test "truncated input is unexpected eof" {
+    for input in ["Content-Length: 5\r\n", "Content-Length: 5\r\n\r\n{}", "Content-Le"] {
+        assert lx_eof(lx_frames(std.bytes.of_str(input).view_of(), 1024)[0])
+    }
+}
+
+test "the id hint only names responses" {
+    assert response_id_hint(std.bytes.of_str("{\"id\": -7, \"result\":").view_of()) == .Some(-7)
+    assert response_id_hint(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\" :12,").view_of()) == .Some(12)
+    assert response_id_hint(std.bytes.of_str("{\"id\":3,\"method\":\"x\",").view_of()).is_none()
+    assert response_id_hint(std.bytes.of_str("{\"id\":\"str\",").view_of()).is_none()
+    assert response_id_hint(std.bytes.of_str("{\"result\":[1,2,3").view_of()).is_none()
+}
+
+test "reserved and non-ascii bytes are escaped" {
+    assert path_to_uri("/a b/#x%?/é.rs") == "file:///a%20b/%23x%25%3F/%C3%A9.rs"
+    assert path_to_uri("/src/main_1-2.~rs") == "file:///src/main_1-2.~rs"
+}
+
+test "paths round trip" {
+    for path in ["/", "/home/dev/a b/c#d/e%f/g?h/ü.rs", "/x/[y]/{z}/@+=,;:!$$&'()*"] {
+        assert uri_to_path(path_to_uri(path)) == .Some(path.clone())
+    }
+}
+
+test "decoding accepts the common spellings of a local file" {
+    for uri in ["file:///a%20b/c.rs", "FILE:///a%20b/c.rs", "file://localhost/a%20b/c.rs", "file:/a%20b/c.rs", "file:///a%20b/c.rs#L3"] {
+        assert uri_to_path(uri) == .Some("/a b/c.rs")
+    }
+    assert uri_to_path("file:///a%2fb") == .Some("/a/b")
+}
+
+test "decoding refuses what is not a local file" {
+    for uri in ["untitled:Untitled-1", "jar:file:///x.jar!/A.class", "https://example.com/a.rs", "file://server/share/a.rs", "file:relative/a.rs", "file:///bad%2", "file:///bad%zz", "file"] {
+        assert uri_to_path(uri).is_none()
+    }
+}
+
+priv fn lx_json(text: str) -> std.json.Value { std.json.Value.parse(text) catch { _ => { assert false; std.json.Value.Null } } }
+
+priv fn lx_range(line: u32, character: u32) -> str { "{\"start\":{\"line\":$line,\"character\":$character},\"end\":{\"line\":$line,\"character\":${character + 1}}}" }
+
+test "every result shape normalises" {
+    assert definition_locations(std.json.Value.Null).is_empty()
+    assert definition_locations(lx_json("{\"uri\":\"file:///a.rs\",\"range\":${lx_range(1, 2)}}")) == [Location { path: "/a.rs", line: 1, character: 2 }]
+    assert definition_locations(lx_json("[{\"uri\":\"file:///a.rs\",\"range\":${lx_range(1, 2)}},{\"uri\":\"jdt://contents/x.class\",\"range\":${lx_range(0, 0)}},{\"uri\":\"file:///b%20c.rs\",\"range\":${lx_range(3, 4)}}]")) == [Location { path: "/a.rs", line: 1, character: 2 }, Location { path: "/b c.rs", line: 3, character: 4 }]
+    assert definition_locations(lx_json("[{\"originSelectionRange\":${lx_range(9, 9)},\"targetUri\":\"file:///l.rs\",\"targetRange\":${lx_range(10, 0)},\"targetSelectionRange\":${lx_range(12, 5)}}]")) == [Location { path: "/l.rs", line: 12, character: 5 }]
+}
+
+test "results are capped" {
+    let items: Vec<str> = []
+    for n in 0..200u32 { items.push("{\"uri\":\"file:///a.rs\",\"range\":${lx_range(n, 0)}}") }
+    assert definition_locations(lx_json("[${std.text.join(items, ",")}]")).len() == MAX_LOCATIONS
+}
+
+test "malformed entries are dropped" {
+    assert definition_locations(lx_json("[{\"uri\":\"file:///a.rs\"},{\"uri\":7,\"range\":${lx_range(0, 0)}},{\"uri\":\"file:///a.rs\",\"range\":{\"start\":{\"line\":-1,\"character\":0}}},\"nonsense\"]")).is_empty()
+}
+
+priv fn lx_progress(token: str, kind: str, extra: str) -> std.json.Value {
+    let more = if extra.is_empty() { "" } else { ",$extra" }
+    lx_json("{\"token\":$token,\"value\":{\"kind\":\"$kind\"$more}}")
+}
+
+test "starting until initialized and exited wins" {
+    let s = State {}
+    assert s.status() == .Starting
+    s.apply_progress(lx_progress("\"t\"", "begin", "\"title\":\"x\""))
+    assert s.status() == .Starting
+    s.initialized = true
+    s.exited = .Some("gone")
+    assert s.status() == .Exited { reason: "gone" }
+}
+
+test "progress tokens drive indexing" {
+    let s = State { initialized: true }
+    assert s.status() == .Ready
+    s.apply_progress(lx_progress("1", "begin", "\"title\":\"Loading\""))
+    s.apply_progress(lx_progress("\"b\"", "begin", "\"title\":\"Indexing\",\"percentage\":5"))
+    s.apply_progress(lx_progress("\"b\"", "report", "\"percentage\":250"))
+    assert s.status() == .Indexing { title: "Indexing", percentage: .Some(100) }
+    s.apply_progress(lx_progress("\"b\"", "end", ""))
+    assert s.status() == .Indexing { title: "Loading", percentage: .None }
+    s.apply_progress(lx_progress("1", "end", ""))
+    assert s.status() == .Ready
+}
+
+test "partial result progress is ignored" {
+    let s = State { initialized: true }
+    s.apply_progress(lx_json("{\"token\":\"p\",\"value\":[1,2]}"))
+    assert s.status() == .Ready
+}
+
+test "server status outranks tokens" {
+    let s = State { initialized: true }
+    s.apply_server_status(lx_json("{\"health\":\"ok\",\"quiescent\":false}"))
+    assert s.status() == .Indexing { title: "Indexing", percentage: .None }
+    s.apply_progress(lx_progress("\"t\"", "begin", "\"title\":\"Building\""))
+    s.apply_server_status(lx_json("{\"health\":\"ok\",\"quiescent\":true}"))
+    assert s.status() == .Ready
+}
+
+test "tokens are bounded" {
+    let s = State { initialized: true }
+    for n in 0..128u64 { s.apply_progress(lx_progress("$n", "begin", "\"title\":\"$n\"")) }
+    assert s.tokens() == 64
+}
+
+test "clip respects char boundaries" {
+    assert clip("héllo", 2) == "h"
+    assert clip("héllo", 3) == "hé"
+    assert clip("hi", 10) == "hi"
+}
+
+priv const SECOND: u64 = 1_000_000_000
+
+test "backoff doubles then gives up" {
+    let start: u64 = 1_000 * SECOND
+    let h = CrashHistory {}
+    assert h.next_delay(start) == .Some(0)
+    h.record(start)
+    assert h.next_delay(start) == .Some(SECOND)
+    h.record(start + 10 * SECOND)
+    assert h.next_delay(start + 10 * SECOND) == .Some(2 * SECOND)
+    h.record(start + 20 * SECOND)
+    assert h.next_delay(start + 20 * SECOND).is_none()
+}
+
+test "crashes outside the window are forgiven" {
+    let start: u64 = 1_000 * SECOND
+    let h = CrashHistory {}
+    for offset in [0u64, 1, 2] { h.record(start + offset * SECOND) }
+    assert h.next_delay(start + 3 * SECOND).is_none()
+    assert h.next_delay(start + CRASH_WINDOW_NS + 2 * SECOND) == .Some(SECOND)
+    assert h.next_delay(start + CRASH_WINDOW_NS * 3) == .Some(0)
+}
