@@ -1054,6 +1054,17 @@ fn show_leads_with_the_verdict_the_hypotheses_explored_and_the_scope() {
     });
     store.insert_findings(run.id, &[blocker]).unwrap();
 
+    let plain = Command::new(env!("CARGO_BIN_EXE_forgectl"))
+        .env_remove("FORGECTL_JSON")
+        .arg("--socket")
+        .arg(&harness.socket)
+        .args(["review", "show", &run.id.to_string()])
+        .output()
+        .unwrap();
+    let markdown = String::from_utf8(plain.stdout).unwrap();
+    assert!(markdown.starts_with("# Forge Review"), "{markdown}");
+    assert!(markdown.contains("The cancel flag stays set after an error"));
+    assert!(markdown.contains("## Verification"));
     let shown = ok(&harness.ctl(&["review", "show", &run.id.to_string()], &[]));
     assert_eq!(
         shown["report"]["verdict"],

@@ -366,6 +366,7 @@ pub(crate) fn dispatch(app: &App, client: &Client, cmd: ReviewCmd) -> Result<(),
             let mut shown = flatten(&response);
             if let Response::Review { run, findings, .. } = &response {
                 shown["report"] = report(run, findings);
+                return present(app, run, findings, shown);
             }
             app.print_ok(shown);
             Ok(())
@@ -1234,10 +1235,87 @@ fn report(run: &ReviewRun, findings: &[domain::Finding]) -> Value {
     })
 }
 
+fn markdown(run: &ReviewRun, findings: &[domain::Finding]) -> String {
+    use std::fmt::Write as _;
+    let subject = match &run.target {
+        ReviewTarget::PullRequest { number, .. } => format!("PR #{number}"),
+        _ => run.branch.clone().unwrap_or_else(|| "Workspace".into()),
+    };
+    let mut text = format!(
+        "# Forge Review · {subject}\n\n`{}` · {:?} · `{}`\n\n{}\n",
+        run.id, run.status, run.head_oid, run.summary
+    );
+    if let Some(error) = &run.error {
+        let _ = writeln!(text, "\n{error}");
+    }
+    if run.status == ReviewStatus::Completed {
+        let _ = writeln!(
+            text,
+            "\n## Findings ({})\n\n{}",
+            findings.len(),
+            domain::review::headline(findings)
+        );
+    }
+    for f in findings {
+        let line = f.line.map(|n| format!(":{n}")).unwrap_or_default();
+        let _ = writeln!(
+            text,
+            "\n### {}. {:?} · {}\n\n`{}{line}` · {}\n\n{}",
+            f.id, f.severity, f.title, f.path, f.category, f.body
+        );
+        if !f.evidence.is_empty() {
+            let _ = writeln!(text, "\n    {}", f.evidence.replace('\n', "\n    "));
+        }
+        if let Some(fix) = &f.suggestion {
+            let _ = writeln!(text, "\n**Suggestion:** {fix}");
+        }
+        if let Some(decision) = &f.decision {
+            let _ = writeln!(text, "\n**Decision:** {decision:?}");
+        }
+    }
+    text.push_str("\n## Verification\n");
+    for item in domain::review::explored(&run.coverage, findings) {
+        let _ = writeln!(
+            text,
+            "\n- {}: {}",
+            item.hypothesis.name(),
+            item.uncovered.as_ref().map_or_else(
+                || format!("{} findings", item.findings),
+                |why| format!("not verified: {why}")
+            )
+        );
+    }
+    for note in &run.coverage.notes {
+        let _ = writeln!(text, "- {note}");
+    }
+    text
+}
+
+fn present(
+    app: &App,
+    run: &ReviewRun,
+    findings: &[domain::Finding],
+    mut result: Value,
+) -> Result<(), u8> {
+    if !app.json {
+        println!("{}", markdown(run, findings));
+    } else {
+        if app.capture.is_some() {
+            result["markdown"] = Value::String(markdown(run, findings));
+        }
+        app.print_ok(result);
+    }
+    Ok(())
+}
+
 fn print_finished(app: &App, run: &ReviewRun, findings: &[domain::Finding]) -> Result<(), u8> {
     if run.status == ReviewStatus::Completed {
-        app.print_ok(json!({ "run": run, "findings": findings, "report": report(run, findings) }));
-        return Ok(());
+        return present(
+            app,
+            run,
+            findings,
+            json!({ "run": run, "findings": findings, "report": report(run, findings) }),
+        );
     }
     Err(app.fail(
         1,
