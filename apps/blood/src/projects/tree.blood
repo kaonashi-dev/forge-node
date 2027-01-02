@@ -9,7 +9,7 @@ const IDLE_FOLD_MIN: u64 = 2
 /// What a line of the Projects view stands for. `Idle` folds a project's idle checkouts; `Actions`
 /// holds the pinned actions under the checkout on screen.
 @derive(Copy, Eq, Show)
-pub enum TreeSpot { Group(Id), Project(Id), Idle(Id), Checkout(Id), Review(Id), Session(Id), Actions(Id) }
+pub enum TreeSpot { Group(Id), Project(Id), Idle(Id), Checkout(Id), Reviews(Id), Review(Id), Session(Id), Actions(Id) }
 
 @derive(Copy, Eq, Show)
 pub enum Fold { None, Open, Shut }
@@ -45,12 +45,14 @@ pub struct ProjectTree {
     pub strip: Strip = Strip {}
     pub slide: TreeSlide = TreeSlide {}
     pub cursor: Option<TreeSpot> = .None
+    pub selected_reviews: Vec<Id> = []
+    pub selection_workspace: Id = Id {}
     /// The cursor shows only once a key has moved it.
     pub keyed: bool = false
     pub focused: bool = false
 }
 
-pub fn TreeSpot.id(x: TreeSpot) -> Id { match x { .Group(id) | .Project(id) | .Idle(id) | .Checkout(id) | .Review(id) | .Session(id) | .Actions(id) => id } }
+pub fn TreeSpot.id(x: TreeSpot) -> Id { match x { .Group(id) | .Project(id) | .Idle(id) | .Checkout(id) | .Reviews(id) | .Review(id) | .Session(id) | .Actions(id) => id } }
 
 /// What the store holds, by what the tree asks for it.
 priv struct TreeSource {
@@ -125,6 +127,7 @@ pub fn App.read_tree(mut s: App) {
         if !shut { for p in own { s.project_lines(x, p, 1, mut out) } }
     }
     s.projects.tree.tops = even_tops(out.len(), s.tree_pitch())
+    s.projects.tree.selected_reviews.retain { id => line_of(out, .Review(id)) is .Some(_) }
     s.projects.tree.lines = move out
     s.projects.tree.slide.gone.clear()
     s.projects.tree.slide.came = 0
@@ -160,7 +163,11 @@ priv fn App.checkout_lines(s: App, x: TreeSource, ix: u64, rank: u64, mut out: V
         waits: shut && x.waiting.contains(w.id), pull: if w.branch.is_empty() { .None } else { x.pulls.lookup(pull_key(w.project, w.branch)) }
     })
     if shut { return }
-    for at in reviews { out.push(TreeLine { spot: .Review(s.review.runs[at].id), ix: at, rank: rank + 3 }) }
+    if !reviews.is_empty() {
+        let folded = s.prefs.reviews_shut.contains(w.id)
+        out.push(TreeLine { spot: .Reviews(w.id), ix: reviews.len(), rank: rank + 3, fold: if folded { .Shut } else { .Open } })
+        if !folded { for at in reviews { out.push(TreeLine { spot: .Review(s.review.runs[at].id), ix: at, rank: rank + 4 }) } }
+    }
     for at in held { out.push(TreeLine { spot: .Session(s.store.sessions[at].id), ix: at, rank: rank + 3 }) }
     if pinned { out.push(TreeLine { spot: .Actions(w.id), ix, rank: rank + 3 }) }
 }
@@ -232,6 +239,7 @@ pub fn App.fold_line(mut s: App, spot: TreeSpot) {
     let old = std.mem.take(mut s.projects.tree.lines)
     match spot {
         .Idle(project) => s.toggle_idle(project)
+        .Reviews(workspace) => s.toggle_reviews(workspace)
         .Group(id) | .Project(id) | .Checkout(id) => s.toggle_fold(id)
         .Session(_) | .Review(_) | .Actions(_) => ()
     }

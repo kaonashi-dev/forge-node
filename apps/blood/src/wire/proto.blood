@@ -95,7 +95,7 @@ pub enum Req {
     Diff { workspace: Id }
     DraftCommit { workspace: Id }
     Commit { workspace: Id, message: str }
-    RefreshPulls { force: bool }
+    RefreshPulls { force: bool, project: Id }
     Branches { project: Id }
     /// Answers when the fetch starts; `RemoteRefsUpdated` says how it ended.
     FetchRemote { project: Id }
@@ -730,7 +730,7 @@ pub fn encode_request(id: u64, req: Req) -> Vec<u8> {
             e.id("workspace_id", workspace)
             e.str_field("message", message)
         }
-        .RefreshPulls { force } => { e.open("RefreshPullRequests", 2); e.flag("force", force); e.nil("project_id") }
+        .RefreshPulls { force, project } => { e.open("RefreshPullRequests", 2); e.flag("force", force); e.opt_id("project_id", project) }
         .Branches { project } => { e.open("ListBranches", 1); e.id("project_id", project) }
         .FetchRemote { project } => { e.open("FetchRemote", 2); e.id("project_id", project); e.nil("remote") }
         .Compare { workspace, base } => {

@@ -1,0 +1,60 @@
+namespace forge
+
+pub struct ReviewSource {
+    pub project: Id
+    pub host: str
+    pub repository: str
+    pub merged: Vec<u64> = []
+}
+
+pub fn App.has_pull_reviews(s: App) -> bool {
+    s.review.runs.any { run => run.workspace == s.workspace && run.lane is .Pull(_) && !s.prefs.closed.contains(run.id) }
+}
+
+pub fn App.review_sources(mut s: App, d: msgpack.Doc, state: msgpack.Node) {
+    let .Some(list) = d.get(state, "sources") else { return }
+    let it = d.array_iter(list)
+    while it.next() is .Some(n) {
+        let project = get_id(d, n, "project_id")
+        let source = ReviewSource { project, host: std.text.lower(get_str(d, n, "host")), repository: std.text.lower(get_str(d, n, "repository")) }
+        if source.host.is_empty() || source.repository.is_empty() { continue }
+        if d.get(n, "merged") is .Some(numbers) {
+            let ids = d.array_iter(numbers)
+            while ids.next() is .Some(id) { if d.as_uint64(id) is .Some(number) && number > 0 { source.merged.push(number) } }
+        }
+        s.review.sources.retain { x => x.project != project }
+        s.review.sources.push(move source)
+    }
+    s.hide_merged()
+}
+
+pub fn App.review_merged(mut s: App, pull: PullRef) {
+    let host = std.text.lower(pull.host)
+    let repository = std.text.lower(pull.repository)
+    if pull.number == 0 || host.is_empty() || repository.is_empty() { return }
+    for source in mut s.review.sources {
+        if source.host == host && source.repository == repository && !source.merged.contains(pull.number) { source.merged.push(pull.number) }
+    }
+    if s.work.pull is .Some(p) && p.link().is(pull) && !p.project.is_none() && !s.review.sources.any({ x => x.project == p.project }) {
+        s.review.sources.push(ReviewSource { project: p.project, host: move host, repository: move repository, merged: [pull.number] })
+    }
+    s.hide_merged()
+}
+
+pub fn App.hide_merged(mut s: App) {
+    if s.review.runs.is_empty() { return }
+    let confirmed = Set.new<(Id, u64)>()
+    for x in s.review.sources { for number in x.merged { let _ = confirmed.insert((x.project, number)) } }
+    if confirmed.is_empty() { return }
+    let projects = Map.new<Id, Id>()
+    for w in s.store.workspaces { projects.insert(w.id, w.project) }
+    let runs: Vec<Id> = []
+    let seen = Set.new<(Id, ReviewLane)>()
+    for r in s.review.runs {
+        let .Pull(number) = r.lane else { continue }
+        if !seen.insert((r.workspace, r.lane)) || r.running() || s.prefs.closed.contains(r.id) { continue }
+        let .Some(project) = projects.lookup(r.workspace) else { continue }
+        if confirmed.contains((project, number)) { runs.push(r.id) }
+    }
+    if !runs.is_empty() { s.close_runs(runs); s.read_tree() }
+}

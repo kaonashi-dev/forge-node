@@ -496,8 +496,9 @@ sequential HTTPS calls with a fresh, unpooled client each time.
 3. **A TTL shorter than the interval between user actions is not a cache.**
    Ten seconds does not survive a person pressing a shortcut twice.
 4. **Cache keys are derived from inputs, not from resolved output.**
-   `RefreshPullRequests` spawns `git remote` per project *before* consulting a
-   cache whose fingerprint comes from the resolved query.
+   `RefreshPullRequests` fingerprints scope, project IDs, Git roots and GitHub
+   settings before resolving remotes. Force refresh picks up edits to a remote
+   before the one-minute expiry.
 5. **Sequential network calls in a loop are a fan-out you forgot to write**, and
    a client rebuilt per call is a TLS handshake you paid for twice.
 
@@ -559,7 +560,6 @@ Carry these forward; they are real, verified, and not yet fixed.
 | Whole-grid delta on a line feed | `DeltaBuilder::delta` | Mid-screen edits now travel as column patches. A line feed can still report `TermDamage::Full` (see Alacritty `Term::damage()`), so that path still repaints the viewport. |
 | `resolved_env` lazy fallback | `Daemon::resolved_env` | Only reachable by a caller that skips `ensure_env`; a debug build asserts on it and a release build logs it, but it would still capture under the lock. |
 | Full fold rescanning | `App.rescan_edited` in `apps/editor/src/app/app.blood` | Every edit rebuilds the whole document's fold regions (`App.refold`); an indent-signature splice would make it incremental. |
-| Git work before PR cache lookup | `daemon::pull_requests::read_listing` | Remote resolution still spawns Git per project before consulting the cache. |
 | Trailing blank cells on the wire | `domain::Row` | ~70% of a typical full delta is default blanks. Eliding them is a decode-side amplification risk (a 6-byte row can claim 1 000 cells) unless the decoder is budgeted per frame. |
 | Transcript text under the lock | `Daemon` session transcript read | Builds up to 4 096 rows of cells under the core lock to keep a 36–96 KB text tail. |
 | Whole-transcript conversation read | `Daemon::get_session_conversation` | Each read streams the agent's whole JSONL to keep its last turns, so a long conversation pays its full length on every read; an offset-resumed read would make it incremental. |

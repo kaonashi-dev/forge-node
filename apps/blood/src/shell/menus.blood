@@ -69,7 +69,9 @@ pub fn App.menu_entries(s: App, of: MenuOf) -> Vec<MenuEntry> {
         .Review(pick) => s.review_menu(pick, mut out)
         .TreeReview(run) => {
             let running = match s.review.run_ix(run) { .Some(ix) => s.review.runs[ix].running(), .None => true }
-            out.push(.Item { label: "Close", glyph: .Some(.Close), note: if running { "Still reviewing" } else { "" }, danger: false, enabled: !running, msg: .Review(.Close(run)) })
+            let n = s.projects.tree.selected_reviews.len()
+            let label = if n > 1 && s.projects.tree.selected_reviews.contains(run) { "Close $n reviews" } else { "Close" }
+            out.push(.Item { label: move label, glyph: .Some(.Close), note: if running { "Still reviewing" } else { "" }, danger: false, enabled: !running, msg: .Review(.Close(run)) })
         }
         .OpenIn(id) => {
             let .Some(ix) = s.store.workspace_ix(id) else { return out }

@@ -157,6 +157,7 @@ pub struct GitHubPullRequest {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PullRequestPage {
     pub pull_requests: Vec<GitHubPullRequest>,
+    pub merged: HashMap<String, Vec<u32>>,
     pub viewer: Option<String>,
     /// Repository identity and GraphQL error message for partial failures.
     pub failures: Vec<(String, String)>,
@@ -808,10 +809,15 @@ fn build_query(
     }
 
     let mut query = format!("query({}) {{\n  viewer {{ login }}\n", variables.join(", "));
+    let merged = if narrow_searches {
+        "    merged: pullRequests(states: MERGED, first: 50, orderBy: { field: UPDATED_AT, direction: DESC }) { nodes { number } }\n"
+    } else {
+        ""
+    };
     for index in 0..repos.len() {
         writeln!(
             query,
-            "  p{index}: repository(owner: $p{index}Owner, name: $p{index}Name) {{\n    nameWithOwner\n    pullRequests(states: OPEN, first: 50, orderBy: {{ field: UPDATED_AT, direction: DESC }}) {{\n      totalCount\n      nodes {{ ...PrFields }}\n    }}\n  }}"
+            "  p{index}: repository(owner: $p{index}Owner, name: $p{index}Name) {{\n    nameWithOwner\n{merged}    pullRequests(states: OPEN, first: 50, orderBy: {{ field: UPDATED_AT, direction: DESC }}) {{\n      nodes {{ ...PrFields }}\n    }}\n  }}"
         )
         .expect("writing to a String cannot fail");
     }
@@ -890,6 +896,7 @@ fn parse_graphql_response(
         })
         .collect::<Vec<_>>();
     let mut pull_requests = Vec::new();
+    let mut merged = HashMap::new();
     let mut seen = HashSet::new();
 
     for (index, repo) in repos.iter().enumerate() {
@@ -931,6 +938,15 @@ fn parse_graphql_response(
             .name_with_owner
             .filter(|identity| !identity.is_empty())
             .unwrap_or_else(|| repo.name_with_owner());
+        if let Some(recent) = raw_repo.merged {
+            merged.insert(
+                repo.name_with_owner().to_ascii_lowercase(),
+                connection_nodes(Some(recent))
+                    .into_iter()
+                    .map(|pr| pr.number)
+                    .collect(),
+            );
+        }
         for raw in connection_nodes(raw_repo.pull_requests) {
             push_pull_request(&mut pull_requests, &mut seen, host, &repository, raw);
         }
@@ -1012,6 +1028,7 @@ fn parse_graphql_response(
 
     Ok(PullRequestPage {
         pull_requests,
+        merged,
         viewer,
         failures,
     })
@@ -1352,6 +1369,12 @@ struct RawRepository {
     name_with_owner: Option<String>,
     #[serde(default)]
     pull_requests: Option<RawConnection<RawPullRequest>>,
+    merged: Option<RawConnection<RawNumber>>,
+}
+
+#[derive(Deserialize)]
+struct RawNumber {
+    number: u32,
 }
 
 type RawSearch = RawConnection<RawPullRequest>;
@@ -1795,6 +1818,21 @@ mod tests {
         assert!(parse_fixture("not json", 1, &repos, false).is_err());
         assert!(parse_fixture(r#"{"data":null}"#, 1, &repos, false).is_err());
         assert!(parse_fixture(r#"{"data":{}}"#, 1, &repos, false).is_err());
+    }
+
+    #[test]
+    fn only_scoped_queries_request_recent_merge_evidence_separate_from_open_rows() {
+        let repos = [repo("github.com", "Acme", "Widgets")];
+        let refs = [&repos[0]];
+        assert!(build_query(&refs, false, true)
+            .0
+            .contains("states: MERGED, first: 50"));
+        assert!(!build_query(&refs, false, false)
+            .0
+            .contains("states: MERGED"));
+        let page = parse_fixture(r#"{"data":{"p0":{"merged":{"nodes":[{"number":96},null]},"pullRequests":{"nodes":[]}}}}"#, 0, &repos, false).unwrap();
+        assert_eq!(page.merged["acme/widgets"], [96]);
+        assert!(page.pull_requests.is_empty());
     }
 
     #[test]

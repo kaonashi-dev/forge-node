@@ -49,6 +49,7 @@ priv fn listed(s: App) -> str {
             .Group(_) => std.text.upper(s.store.groups[x.ix].name)
             .Project(_) => s.store.projects[x.ix].name.clone()
             .Idle(_) => "${x.ix} idle"
+            .Reviews(_) => "${x.ix} reviews"
             .Checkout(_) => s.store.workspaces[x.ix].label()
             .Review(id) => "?${id.lo}"
             .Session(_) => "-${s.store.sessions[x.ix].label()}"

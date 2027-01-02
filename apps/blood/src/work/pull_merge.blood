@@ -157,6 +157,7 @@ pub fn App.submit_merge(mut s: App) {
 /// `PullRequestMerged`. The dialog may be closed by now; its answer is then a notice.
 pub fn App.pull_merged(mut s: App, d: msgpack.Doc, body: msgpack.Node) {
     let told = decode_pull_ref(d, body)
+    if get_str(d, body, "error").is_empty() && get_str(d, body, "queued").is_empty() { s.review_merged(told) }
     let .Some(ix) = s.work.merging.find_index({ x => x.is(told) }) else { return }
     let at = (try s.work.merging.remove(ix)).ok() ?? told
     let why = get_str(d, body, "error")

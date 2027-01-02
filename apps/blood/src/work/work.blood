@@ -106,6 +106,8 @@ pub struct Work {
     pub transcript: Transcript
     pub pulls: Strip = Strip {}
     pub pulls_fetch: Fetch
+    pub requested_project: Id = Id {}
+    pub listed_project: Id = Id {}
     pub pull_failures: Vec<str> = []
     pub pull_sources: Vec<str> = []
     pub pull_haystacks: Vec<str> = []
@@ -189,10 +191,7 @@ pub fn App.work_update(mut s: App, move msg: WorkMsg, mut c: ui.Cmds<Msg>) {
             s.send(.DeleteExternal { session: run.session.clone(), provider: run.provider.clone(), profile: run.profile })
         }
         .ReloadTranscript => s.load_transcript()
-        .RefreshPulls => if !s.work.pulls_fetch.busy {
-            s.work.pulls_fetch.start()
-            s.send(.RefreshPulls { force: true })
-        }
+        .RefreshPulls => s.refresh_pulls(true)
         .PullScope(scope) => {
             s.write_pref(PULL_SCOPE_KEY, scope.value())
             s.work.pulls.at = 0.0
@@ -228,11 +227,15 @@ priv fn is_web(url: str) -> bool { url.starts_with("http://") || url.starts_with
 
 pub fn App.work_shown(mut s: App, rail: Rail) {
     if rail == .History { s.load_runs() }
-    // The first look reads them; after that it takes a press.
-    if rail == .Pulls && s.link == .Up && s.store.pulls_at == 0 && !s.work.pulls_fetch.busy {
-        s.work.pulls_fetch.start()
-        s.send(.RefreshPulls { force: false })
-    }
+    if rail == .Pulls { s.refresh_pulls(false) }
+}
+
+pub fn App.refresh_pulls(mut s: App, force: bool) {
+    let project = s.active_project()
+    if s.link != .Up || (s.work.pulls_fetch.busy && s.work.requested_project == project) { return }
+    s.work.requested_project = project
+    s.work.pulls_fetch.start()
+    s.send(.RefreshPulls { force, project })
 }
 
 /// Runs once a second, so that nothing is said to load while the daemon is away.
@@ -267,6 +270,7 @@ pub fn App.work_store_changed(mut s: App) {
 pub fn App.work_workspace_changed(mut s: App) {
     s.rebuild_history()
     s.rebuild_pull_rows()
+    if s.rail == .Pulls || s.has_pull_reviews() { s.refresh_pulls(false) }
 }
 
 priv fn App.load_runs(mut s: App) {
@@ -360,6 +364,10 @@ pub fn App.rebuild_history(mut s: App) {
 
 priv fn App.rebuild_pull_rows(mut s: App) {
     s.work.pull_rows = pull_rows(s.store.pulls, s.work.pull_haystacks, s.pull_scope(), s.active_project(), s.work.pull_filter)
+    if !s.active_project().is_none() && s.work.listed_project != s.active_project() {
+        let project = s.active_project()
+        s.work.pull_rows.retain { row => row is .Pull(i) && s.store.pulls[i].project == project }
+    }
     let heights = [if row is .Others { OTHERS_H } else { PULL_H } for row in s.work.pull_rows]
     s.work.pull_tops = tops_of(heights)
 }
@@ -375,6 +383,8 @@ pub fn PullRequest.same(a: PullRequest, b: PullRequest) -> bool {
 
 /// The store took a new pull-request listing; `state` is its `PullRequestState`.
 pub fn App.work_pulls_arrived(mut s: App, d: msgpack.Doc, state: msgpack.Node) {
+    s.work.listed_project = get_id(d, state, "project_id")
+    s.review_sources(d, state)
     s.work.pull_failures = decode_pull_failures(d, state)
     s.work.pull_sources = decode_pull_sources(d, state, s.store)
     s.work.pull_haystacks = [pull_haystack(p) for p in s.store.pulls]
@@ -419,7 +429,7 @@ pub fn App.work_failed(mut s: App, move req: Req, message: str) {
             if s.work.transcript.is(session, provider, profile) { s.work.transcript.fetch.fail_with(message) }
         }
         .DeleteExternal { .. } => s.work.delete_error = message.clone()
-        .RefreshPulls { .. } => s.work.pulls_fetch.fail_with(message)
+        .RefreshPulls { project, .. } => if project == s.work.requested_project { s.work.pulls_fetch.fail_with(message) }
         _ => ()
     }
 }

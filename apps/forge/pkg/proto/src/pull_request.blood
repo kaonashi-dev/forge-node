@@ -102,6 +102,7 @@ pub struct PullRequestSource {
     pub host: Option<str>
     pub repository: Option<str>
     pub status: PullRequestSourceStatus
+    pub merged: Vec<u32> = []
 }
 
 @derive(Copy, Eq, Show)
@@ -308,19 +309,21 @@ impl Wire for PullRequestFailure {
 
 impl Wire for PullRequestSource {
     fn write(x: PullRequestSource, mut w: msgpack.Writer) fails { msgpack.Error } {
-        put_struct(mut w, 4)
+        put_struct(mut w, if x.merged.is_empty() { 4 } else { 5 })
         put(mut w, "project_id", x.project_id)?
         put(mut w, "host", x.host)?
         put(mut w, "repository", x.repository)?
         put(mut w, "status", x.status)?
+        if !x.merged.is_empty() { put(mut w, "merged", x.merged)? }
     }
     fn read(d: msgpack.Doc, n: msgpack.Node) -> PullRequestSource fails { WireError } {
-        expect_struct(d, n, "PullRequestSource", 4)?
+        expect_struct(d, n, "PullRequestSource", 5)?
         PullRequestSource {
             project_id: req(d, n, "project_id", 0)?
             host: opt(d, n, "host", 1)?
             repository: opt(d, n, "repository", 2)?
             status: req(d, n, "status", 3)?
+            merged: def<Vec<u32>>(d, n, "merged", 4, [])?
         }
     }
 }

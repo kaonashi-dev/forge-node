@@ -98,7 +98,7 @@ priv fn TreeSpot.menu(x: TreeSpot) -> Option<MenuOf> {
     match x {
         .Group(id) => .Some(.Group(id))
         .Project(id) => .Some(.Project(id))
-        .Idle(_) | .Actions(_) => .None
+        .Idle(_) | .Reviews(_) | .Actions(_) => .None
         .Review(id) => .Some(.TreeReview(id))
         .Checkout(id) => .Some(.Checkout(id))
         .Session(id) => .Some(.Session(id))
@@ -120,7 +120,7 @@ priv fn row_menu(mut v: ui.View<Msg>, of: MenuOf) {
 
 /// One line with its guides, and the gap under it, so the guides meet.
 priv fn App.tree_line(s: App, mut v: ui.View<Msg>, x: TreeLine) {
-    let (kind, depth): (str, u64) = match x.spot { .Group(_) => ("g", 0), .Project(_) => ("p", 0), .Idle(_) => ("idle", 1), .Checkout(_) => ("w", 1), .Review(_) => ("r", 2), .Session(_) => ("s", 2), .Actions(_) => ("a", 2) }
+    let (kind, depth): (str, u64) = match x.spot { .Group(_) => ("g", 0), .Project(_) => ("p", 0), .Idle(_) => ("idle", 1), .Checkout(_) => ("w", 1), .Reviews(_) => ("reviews", 2), .Review(_) => ("r", 3), .Session(_) => ("s", 2), .Actions(_) => ("a", 2) }
     // Only rows with hover-only controls read hover: it makes every hover change rebuild the view.
     let hovered = (x.spot is .Project(_) || x.spot is .Checkout(_)) && v.hover_within(v.id_at(kind, x.spot.id().lo))
     v.row_at(kind, x.spot.id().lo, ui.Box { w: .Fill, h: .Fixed(s.tree_pitch()) }) { mut v =>
@@ -135,13 +135,26 @@ priv fn App.tree_line(s: App, mut v: ui.View<Msg>, x: TreeLine) {
             .Project(id) => s.project_row(mut v, x, id, spec, hovered)
             .Idle(_) => s.idle_row(mut v, x, spec)
             .Checkout(id) => s.checkout_row(mut v, x, id, spec, hovered)
+            .Reviews(id) => s.reviews_row(mut v, x, id, spec)
             .Review(id) => s.review_row(mut v, x, id, spec)
             .Session(id) => s.session_row(mut v, x, id, spec)
             .Actions(id) => s.pinned_row(mut v, id, spec)
         }
-        if !(x.spot is .Session(_)) { v.on_click(.Projects(.Press(x.spot))) }
+        if !(x.spot is .Session(_) | .Review(_)) { v.on_click(.Projects(.Press(x.spot))) }
     }
     if x.spot is .Session(id) { s.session_row_input(mut v, id) }
+    if x.spot is .Review(id) {
+        v.on_input { move e => s.review_row_input(id, move e) }
+    }
+}
+
+pub fn App.review_row_input(s: App, id: Id, move e: ui.InputEvent) -> ui.Reply<Msg> {
+    match e.kind {
+        .Down { button: .Left, .. } => .Send(.Projects(if e.mods.cmd { .ToggleReview(id) } else { .Press(.Review(id)) }))
+        .Down { button: .Right, .. } => .Send(.OpenMenu(Menu { of: .TreeReview(id), x: e.rect.x + e.x, y: e.rect.y + e.y }))
+        .Wheel { dy, precise, .. } => s.sidebar_wheel(e, .Some(wheel_on(dy, precise)))
+        _ => .Pass
+    }
 }
 
 /// A session's row opens it on a press and renames it on a second one. A click control would hide
@@ -277,10 +290,24 @@ priv fn App.checkout_row(s: App, mut v: ui.View<Msg>, x: TreeLine, id: Id, spec:
     })
 }
 
+priv fn App.reviews_row(s: App, mut v: ui.View<Msg>, line: TreeLine, id: Id, spec: RowSpec) {
+    let open = line.fold == .Open
+    let n = s.projects.tree.selected_reviews.len()
+    let picked = n > 0 && s.projects.tree.selection_workspace == id
+    let after = if !open { 0.0 } else if picked { 126.0 } else { 70.0 }
+    let angle = openness(mut v, "fold", open)
+    list_row(mut v, "row", RowSpec { emphasis: .Quiet, before: ICON_SMALL, after, ..spec }, "Reviews (${line.ix})", s.theme, { mut v => chevron(mut v, "c", angle, s.theme.subtle) }, { mut v =>
+        if open {
+            small_button(mut v, "all", "Select all", .Ghost, true, s.theme, .Projects(.SelectReviews(id)))
+            if picked { small_button(mut v, "close", "Close $n", .Outline, true, s.theme, .Review(.Close(s.projects.tree.selected_reviews[0]))) }
+        }
+    })
+}
+
 priv fn App.review_row(s: App, mut v: ui.View<Msg>, line: TreeLine, id: Id, spec: RowSpec) {
     let t: view Theme = s.theme
     let r = s.review.runs[line.ix]
-    let on = s.center == .Review && s.review.shown_id() == id
+    let on = if s.projects.tree.selected_reviews.is_empty() { s.center == .Review && s.review.shown_id() == id } else { s.projects.tree.selected_reviews.contains(id) }
     let (word, kind) = r.status()
     let word_w = v.measure_text(word, ui.Font.sized(TEXT_SMALL, FACE_MEDIUM))
     list_row(mut v, "row", RowSpec { emphasis: .Quiet, selected: on, before: ICON_ROW, after: word_w, ..spec }, if r.lane == .Changes { "Review" } else { "Review ${r.lane.label()}" }, t, { mut v => glyph(mut v, "i", .Review, ICON_ROW, if on { t.text } else { t.muted }) }, { mut v =>

@@ -20,6 +20,7 @@ use crate::config::GithubConfig;
 
 /// A remote listing is reused for one minute when it answers the same query.
 const CACHE_TTL: Duration = Duration::from_secs(60);
+const OTHER_PROJECTS: usize = 3;
 /// Pull requests opened by URL that a listing refresh keeps; the oldest goes first.
 const MAX_PINNED: usize = 8;
 /// Forgotten pull requests a read that started earlier is filtered against. A
@@ -47,10 +48,16 @@ enum InFlight {
 
 /// A completed pull-request refresh, plus the pull requests read one at a time.
 #[derive(Default)]
-pub struct Cache {
+struct Listing {
     fetched_at: Option<Instant>,
     fingerprint: u64,
     state: PullRequestState,
+}
+
+#[derive(Default)]
+pub struct Cache {
+    current: Listing,
+    recent: VecDeque<Listing>,
     pinned: VecDeque<PullRequest>,
     in_flight: HashSet<(InFlight, PullRequestKey)>,
     /// Bumped by every mutation a host read that started earlier cannot have seen.
@@ -63,7 +70,7 @@ impl Cache {
     /// Return the cached state without resolving Git remotes or invoking `gh`.
     #[must_use]
     pub fn snapshot(&self) -> PullRequestState {
-        let mut state = self.state.clone();
+        let mut state = self.current.state.clone();
         state.pull_requests.extend(self.pinned.iter().cloned());
         dedupe_and_sort(&mut state.pull_requests);
         state
@@ -71,7 +78,7 @@ impl Cache {
 
     /// Return a fresh answer when it was produced for the same query.
     #[must_use]
-    pub fn fresh(&self, fingerprint: u64) -> Option<PullRequestState> {
+    pub fn fresh(&mut self, fingerprint: u64) -> Option<PullRequestState> {
         self.fresh_at(fingerprint, Instant::now())
     }
 
@@ -91,7 +98,8 @@ impl Cache {
     /// Force the next matching lookup to refresh while retaining the last
     /// snapshot until its replacement arrives.
     pub fn invalidate(&mut self) {
-        self.fetched_at = None;
+        self.current.fetched_at = None;
+        self.recent.clear();
         self.generation += 1;
     }
 
@@ -128,13 +136,14 @@ impl Cache {
     /// The project the cached listing was narrowed to.
     #[must_use]
     pub fn scope(&self) -> Option<ProjectId> {
-        self.state.project_id
+        self.current.state.project_id
     }
 
     /// Drop a pull request that is no longer open from the listing and the pins.
     fn forget(&mut self, key: &PullRequestKey) {
         let other = |pr: &PullRequest| key_of(&pr.host, &pr.repository, pr.number) != *key;
-        self.state.pull_requests.retain(other);
+        self.current.state.pull_requests.retain(other);
+        self.recent.clear();
         self.pinned.retain(other);
         self.forgotten.push_back((self.generation, key.clone()));
         while self.forgotten.len() > MAX_FORGOTTEN {
@@ -158,12 +167,30 @@ impl Cache {
         self.in_flight.remove(&(kind, key));
     }
 
-    fn fresh_at(&self, fingerprint: u64, now: Instant) -> Option<PullRequestState> {
-        let fresh = self.fingerprint == fingerprint
-            && self
-                .fetched_at
-                .is_some_and(|at| now.saturating_duration_since(at) < CACHE_TTL);
-        fresh.then(|| self.snapshot())
+    fn show(&mut self, listing: Listing) {
+        let old = std::mem::replace(&mut self.current, listing);
+        if old.state.project_id.is_some()
+            && old.state.project_id != self.scope()
+            && old.fetched_at.is_some()
+        {
+            self.recent.push_front(old);
+            self.recent.truncate(OTHER_PROJECTS);
+        }
+    }
+
+    fn fresh_at(&mut self, fingerprint: u64, now: Instant) -> Option<PullRequestState> {
+        let fresh = |entry: &Listing| {
+            entry.fingerprint == fingerprint
+                && entry
+                    .fetched_at
+                    .is_some_and(|at| now.saturating_duration_since(at) < CACHE_TTL)
+        };
+        if !fresh(&self.current) {
+            let index = self.recent.iter().position(fresh)?;
+            let listing = self.recent.remove(index)?;
+            self.show(listing);
+        }
+        Some(self.snapshot())
     }
 
     fn update_at(
@@ -179,10 +206,53 @@ impl Cache {
                 !self.forgotten_since(generation, &key_of(&pr.host, &pr.repository, pr.number))
             });
         }
-        self.fingerprint = fingerprint;
-        self.state = state;
-        self.fetched_at = (!overtaken).then_some(now);
+        if let Some(i) = self
+            .recent
+            .iter()
+            .position(|x| x.state.project_id == state.project_id)
+        {
+            if let Some(previous) = self.recent.remove(i) {
+                self.show(previous);
+            }
+        }
+        if state.error.is_some() && self.current.fingerprint == fingerprint && !overtaken {
+            let old = &mut self.current.state;
+            if state
+                .sources
+                .iter()
+                .map(source_identity)
+                .eq(old.sources.iter().map(source_identity))
+            {
+                state.pull_requests = std::mem::take(&mut old.pull_requests);
+                state.viewers = std::mem::take(&mut old.viewers);
+                state.refreshed_at = old.refreshed_at.or(state.refreshed_at);
+            }
+        }
+        self.pinned.retain(|pr| {
+            !state.sources.iter().any(|s| {
+                s.host
+                    .as_ref()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(&pr.host))
+                    && s.repository
+                        .as_ref()
+                        .is_some_and(|r| r.eq_ignore_ascii_case(&pr.repository))
+                    && s.merged.contains(&pr.number)
+            })
+        });
+        self.show(Listing {
+            fingerprint,
+            state,
+            fetched_at: (!overtaken).then_some(now),
+        });
     }
+}
+
+fn source_identity(source: &PullRequestSource) -> (ProjectId, Option<&str>, Option<&str>) {
+    (
+        source.project_id,
+        source.host.as_deref(),
+        source.repository.as_deref(),
+    )
 }
 
 /// The project data copied while the daemon core lock is held.
@@ -774,12 +844,12 @@ pub(crate) fn next_refresh(
 /// One listing pass for `ask`: the cached answer when it is fresh for the
 /// same question, else a host read that replaces it.
 pub(crate) fn read_listing(daemon: &crate::Daemon, ask: RefreshAsk) -> PullRequestState {
-    let (projects, path_entries) = daemon.pull_request_inputs(ask.scope);
+    let (mut projects, path_entries) = daemon.pull_request_inputs(ask.scope);
     let config = &daemon.config().github;
-    let query = resolve(projects, config);
-    let fingerprint = fingerprint(&query, config, ask.scope);
+    projects.sort_unstable_by_key(|(id, _)| *id);
+    let fingerprint = fingerprint(&projects, config, ask.scope);
     let (cached, generation) = {
-        let cache = daemon.pull_request_cache();
+        let mut cache = daemon.pull_request_cache();
         let cached = if ask.force {
             None
         } else {
@@ -788,7 +858,7 @@ pub(crate) fn read_listing(daemon: &crate::Daemon, ask: RefreshAsk) -> PullReque
         (cached, cache.generation())
     };
     cached.unwrap_or_else(|| {
-        let state = refresh(query, config, path_entries, ask.scope);
+        let state = refresh(resolve(projects, config), config, path_entries, ask.scope);
         let mut cache = daemon.pull_request_cache();
         cache.update(fingerprint, state, generation);
         cache.snapshot()
@@ -799,7 +869,18 @@ pub(crate) fn read_listing(daemon: &crate::Daemon, ask: RefreshAsk) -> PullReque
 /// cached listing is narrowed to another project, `project`'s is read from the
 /// host without replacing it: the cache holds what the person's view asked for.
 pub(crate) fn known_for(daemon: &crate::Daemon, project: Option<ProjectId>) -> Vec<PullRequest> {
-    let snapshot = daemon.pull_request_cache().snapshot();
+    let cache = daemon.pull_request_cache();
+    if let Some(entry) = cache.recent.iter().find(|entry| {
+        entry.state.project_id == project
+            && entry.fetched_at.is_some_and(|at| at.elapsed() < CACHE_TTL)
+    }) {
+        let mut rows = entry.state.pull_requests.clone();
+        rows.extend(cache.pinned.iter().cloned());
+        dedupe_and_sort(&mut rows);
+        return rows;
+    }
+    let snapshot = cache.snapshot();
+    drop(cache);
     let Some(project) = project else {
         return snapshot.pull_requests;
     };
@@ -831,48 +912,18 @@ fn source(
         host,
         repository,
         status,
+        merged: Vec::new(),
     }
 }
 
-/// Fingerprint the resolved question and every setting that changes its answer.
+/// A remote URL edited outside Forge is picked up at expiry or on a forced refresh.
 #[must_use]
-pub(crate) fn fingerprint(query: &Query, config: &GithubConfig, scope: Option<ProjectId>) -> u64 {
+fn fingerprint(projects: &[ProjectSource], config: &GithubConfig, scope: Option<ProjectId>) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     // A narrowed listing asks narrower searches, even of the same repositories.
     scope.hash(&mut hasher);
 
-    // Include all sources as well as eligible repositories. A newly added
-    // unsupported/local project still needs its own source status in the next
-    // full state even though it does not add a host query.
-    query.sources.len().hash(&mut hasher);
-    for source in &query.sources {
-        source.project_id.hash(&mut hasher);
-        source
-            .host
-            .as_deref()
-            .map(str::to_ascii_lowercase)
-            .hash(&mut hasher);
-        source
-            .repository
-            .as_deref()
-            .map(str::to_ascii_lowercase)
-            .hash(&mut hasher);
-        source_status_tag(&source.status).hash(&mut hasher);
-    }
-    query.repositories.len().hash(&mut hasher);
-    for eligible in &query.repositories {
-        eligible.project_id.hash(&mut hasher);
-        eligible
-            .repository
-            .host
-            .to_ascii_lowercase()
-            .hash(&mut hasher);
-        eligible
-            .repository
-            .name_with_owner()
-            .to_ascii_lowercase()
-            .hash(&mut hasher);
-    }
+    projects.hash(&mut hasher);
 
     config.executable.hash(&mut hasher);
     config.timeout_secs.hash(&mut hasher);
@@ -886,19 +937,6 @@ pub(crate) fn fingerprint(query: &Query, config: &GithubConfig, scope: Option<Pr
     enterprise_hosts.dedup();
     enterprise_hosts.hash(&mut hasher);
     hasher.finish()
-}
-
-fn source_status_tag(status: &PullRequestSourceStatus) -> u8 {
-    match status {
-        PullRequestSourceStatus::Ready => 0,
-        PullRequestSourceStatus::NoGitRepository => 1,
-        PullRequestSourceStatus::NoRemote => 2,
-        PullRequestSourceStatus::UnsupportedHost => 3,
-        PullRequestSourceStatus::InvalidRemote => 4,
-        PullRequestSourceStatus::Failed => 5,
-        PullRequestSourceStatus::Unknown => 6,
-        _ => 7,
-    }
 }
 
 /// Query every eligible host and map transport rows into domain state.
@@ -1013,6 +1051,16 @@ fn apply_page(
     pull_requests: &mut Vec<PullRequest>,
 ) {
     let viewer = page.viewer.as_deref();
+    for source in sources
+        .iter_mut()
+        .filter(|s| s.host.as_deref() == Some(host))
+    {
+        if let Some(repository) = &source.repository {
+            if let Some(numbers) = page.merged.get(&repository.to_ascii_lowercase()) {
+                source.merged.clone_from(numbers);
+            }
+        }
+    }
     let projects: HashMap<(String, String), ProjectId> = eligible
         .iter()
         .map(|eligible| {
@@ -1309,25 +1357,45 @@ mod tests {
         }
     }
 
-    fn query(project_id: ProjectId, host: &str, repository: &str) -> Query {
-        let (owner, name) = repository.split_once('/').expect("owner/name");
-        Query {
-            sources: vec![source(
-                project_id,
-                Some(host.to_string()),
-                Some(repository.to_string()),
-                PullRequestSourceStatus::Ready,
-            )],
-            failures: Vec::new(),
-            repositories: vec![EligibleRepository {
-                project_id,
-                repository: GitHubRepo {
-                    host: host.to_string(),
-                    owner: owner.to_string(),
-                    name: name.to_string(),
-                },
-            }],
-        }
+    fn query(project_id: ProjectId, root: &str) -> [ProjectSource; 1] {
+        [(project_id, Some(root.into()))]
+    }
+
+    #[test]
+    fn switching_projects_reuses_recent_results_and_a_timeout_preserves_only_its_own_rows() {
+        let a = ProjectId::new();
+        let b = ProjectId::new();
+        let mut cache = Cache::default();
+        cache.update(
+            1,
+            PullRequestState {
+                project_id: Some(a),
+                ..listing(&[17])
+            },
+            0,
+        );
+        cache.update(
+            2,
+            PullRequestState {
+                project_id: Some(b),
+                ..listing(&[31])
+            },
+            0,
+        );
+        assert_eq!(numbers(&cache.fresh(1).unwrap()), [17]);
+        assert_eq!(cache.scope(), Some(a));
+        cache.update(
+            2,
+            PullRequestState {
+                project_id: Some(b),
+                ..state("timeout")
+            },
+            0,
+        );
+        assert_eq!(numbers(&cache.snapshot()), [31]);
+        assert_eq!(cache.snapshot().error.as_deref(), Some("timeout"));
+        cache.invalidate();
+        assert!(cache.fresh(1).is_none());
     }
 
     #[test]
@@ -1359,22 +1427,16 @@ mod tests {
         let first = ProjectId::new();
         let second = ProjectId::new();
         let config = GithubConfig::default();
-        let base = fingerprint(&query(first, "github.com", "Acme/one"), &config, None);
+        let base = fingerprint(&query(first, "Acme/one"), &config, None);
 
-        assert_ne!(
-            base,
-            fingerprint(&query(second, "github.com", "Acme/one"), &config, None)
-        );
-        assert_ne!(
-            base,
-            fingerprint(&query(first, "github.com", "Acme/two"), &config, None)
-        );
+        assert_ne!(base, fingerprint(&query(second, "Acme/one"), &config, None));
+        assert_ne!(base, fingerprint(&query(first, "Acme/two"), &config, None));
 
         let mut configured = config;
         configured.include_all_repos = true;
         assert_ne!(
             base,
-            fingerprint(&query(first, "github.com", "Acme/one"), &configured, None)
+            fingerprint(&query(first, "Acme/one"), &configured, None)
         );
     }
 
@@ -1533,7 +1595,7 @@ mod tests {
     fn a_scoped_and_an_unscoped_listing_never_answer_for_each_other() {
         let project = ProjectId::new();
         let config = GithubConfig::default();
-        let query = || query(project, "github.com", "acme/one");
+        let query = || query(project, "acme/one");
         let everything = fingerprint(&query(), &config, None);
         let narrowed = fingerprint(&query(), &config, Some(project));
         assert_ne!(everything, narrowed);
