@@ -4922,8 +4922,12 @@ impl Daemon {
                 .descriptor(provider)
                 .cloned()
                 .ok_or_else(|| ProtocolError::invalid_request("unknown provider"))?;
-            agents::launch_options::validate(&descriptor, &options)
-                .map_err(|e| ProtocolError::invalid_request(e.to_string()))?;
+            if structured_review.is_some() {
+                agents::launch_options::validate_review(&descriptor, &options)
+            } else {
+                agents::launch_options::validate(&descriptor, &options)
+            }
+            .map_err(|e| ProtocolError::invalid_request(e.to_string()))?;
         }
         let _span = tracing::info_span!("session.create", %workspace_id, ?kind).entered();
 

@@ -18,6 +18,23 @@ Three pieces own it, in that order:
 
 ## Before the first review
 
+Inside a Forge session, `forgectl review start --wait` uses that checkout and
+the configured reviewer without prompting. Add `--pr 123` to review a PR.
+The CLI prints Markdown for a completed review and `review show`; `--json`
+keeps the machine-readable report. The `review_start` (with `wait`) and
+`review_show` tools return Markdown as text and the records as structured
+content. Reviewer answers still carry anchors and evidence for validation.
+
+In Projects, expand **Reviews** under a checkout. Use ⌘-click or **Select all**
+and **Close** to hide finished reviews without deleting history. A confirmed
+merge also hides its finished review. Refreshing a project checks its 50 most
+recently updated merged PRs; absence from the open list proves nothing.
+
+In the default parallel review, a changed persistence contract reserves a
+remaining specialist slot for `MigrationGap` before model routing. Explicit
+hypotheses and the configured reviewer budget take precedence. `DeadCode`
+checks redundant paths and reports optional simplifications separately from bugs.
+
 Choose **Set up context** (also under Customize). A separate interactive
 agent session reads the project and asks about invariants, incidents and
 services. This is a writable session instructed to ask before saving. Refresh
@@ -834,7 +851,7 @@ knowledge base's size.
 |-----|---------|--------|
 | `provider` | `claude` | structured reviewer: `claude`, `opencode` or `cursor` |
 | `timeout_secs` | `900` | a run with no answer by then fails and its session is stopped; capped at 24 h |
-| `model`, `effort` | unset | the provider's own default; a run may override both |
+| `model`, `effort` | unset | parallel reviews on the default account: Claude uses medium effort; OpenCode uses the last selected `provider/model` with `#medium` when available. Single reviewers use provider defaults. A run may override either. |
 | `instructions` | empty | added before every repository's `prompt.md`; over 4 096 bytes is ignored with a note |
 | `skills` | `[]` | skills every reviewer loads by name, before a repository's and a preset's ([Skills](#skills)) |
 | `reviewers` | `3` | agents per review, clamped to 1..=8; `1` is the single v1 reviewer |

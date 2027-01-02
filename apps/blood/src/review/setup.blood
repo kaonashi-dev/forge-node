@@ -15,6 +15,8 @@ pub struct ReviewStart {
     pub base: str = ""
     pub depth: Option<Depth> = .None
     pub provider: str = ""
+    pub model: str = ""
+    pub effort: str = ""
     pub profile: Id = Id {}
     pub preset: str = ""
     pub words: str = ""
@@ -34,6 +36,8 @@ pub struct ReviewSetup {
     pub depth: Option<Depth> = .None
     /// None for the first agent that can review.
     pub agent: Option<AgentRef> = .None
+    pub model: str = ""
+    pub effort: str = ""
     pub reference: str = ""
     pub words: str = ""
     /// A linked pull request no listing has, read before the review can say where it runs.
@@ -53,6 +57,8 @@ pub enum SetupMsg {
     Preset(str)
     Depth(Option<Depth>)
     Agent(AgentRef)
+    Model(str)
+    Effort(str)
     Reference(str)
     Words(str)
     Start
@@ -68,7 +74,7 @@ pub struct SetupTarget { pub workspace: Id, pub lane: ReviewLane, pub base: str 
 
 /// The subject and the words belong to one checkout; the agent and the depth do not.
 pub fn ReviewSetup.for_checkout(move x: ReviewSetup) -> ReviewSetup {
-    ReviewSetup { depth: x.depth, agent: move x.agent, starting: x.starting }
+    ReviewSetup { depth: x.depth, agent: move x.agent, model: move x.model, effort: move x.effort, starting: x.starting }
 }
 
 /// Settles on the repository's preset when the chosen one is not offered here.
@@ -167,6 +173,7 @@ pub fn App.setup_start(s: App, at: SetupTarget) -> Result<ReviewStart, str> {
         workspace: at.workspace, lane: at.lane, base: at.base.clone()
         depth: if c.presets[preset].depth is .Some(_) { .None } else { x.depth }
         provider: r.agent.provider.clone(), profile: r.agent.profile, preset: x.preset.clone(), words, reference: x.reference.trim()
+        model: x.model.trim(), effort: x.effort.clone()
     })
 }
 
@@ -231,7 +238,13 @@ pub fn App.setup_update(mut s: App, move msg: SetupMsg, mut c: ui.Cmds<Msg>) {
         .Number(text) => { s.review.setup.number = move text; s.review.error = "" }
         .Preset(id) => s.review.setup.preset = move id
         .Depth(d) => s.review.setup.depth = d
-        .Agent(agent) => s.review.setup.agent = .Some(move agent)
+        .Agent(agent) => {
+            s.review.setup.model = ""
+            s.review.setup.effort = ""
+            s.review.setup.agent = .Some(move agent)
+        }
+        .Model(model) => s.review.setup.model = move model
+        .Effort(level) => s.review.setup.effort = move level
         .Reference(text) => s.review.setup.reference = move text
         .Words(text) => {
             s.review.setup.words = move text
@@ -358,6 +371,10 @@ pub fn App.draw_setup(s: App, mut v: ui.View<Msg>) {
                     .Some(r) => review_pick(mut v, "pick", r.label, true, .Agent, t)
                     .None => setup_note(mut v, "none", "No installed agent can run a Forge Review.", t.warning.text)
                 }
+            }
+            setup_row(mut v, "model", "Model", t) { mut v => entry(mut v, "input", "Default model", x.model, t) { move text => .Review(.Setup(.Model(move text))) } }
+            setup_row(mut v, "effort", "Effort", t) { mut v =>
+                review_segments(mut v, "level", [("Default", x.effort.is_empty()), ("Low", x.effort == "low"), ("Medium", x.effort == "medium"), ("High", x.effort == "high")], t) { ix => .Setup(.Effort(match ix { 1 => "low", 2 => "medium", 3 => "high", _ => "" })) }
             }
             setup_row(mut v, "spec", "Spec or ticket", t) { mut v => entry(mut v, "input", "docs/spec.md, #123, PAY-412 or a ticket URL", x.reference, t) { move text => .Review(.Setup(.Reference(move text))) } }
             let custom = x.preset == "custom"

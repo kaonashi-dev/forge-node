@@ -2,6 +2,81 @@ use domain::{AgentDescriptor, AgentLaunchOptions, EffortSpelling};
 
 use crate::AgentError;
 
+pub fn review_defaults(
+    descriptor: &AgentDescriptor,
+    options: &mut AgentLaunchOptions,
+    env: impl FnOnce() -> domain::ResolvedEnvironment,
+) {
+    if descriptor.id.as_str() == "opencode" {
+        if options.model.is_none() {
+            options.model = crate::commit_message::opencode_current_model(&env());
+        }
+        if options.model.is_some() && options.effort.is_none() {
+            options.effort = Some("medium".into());
+        }
+    } else if descriptor.id.as_str() == "claude" && options.effort.is_none() {
+        options.effort = Some("medium".into());
+    }
+}
+
+pub fn validate_review(
+    descriptor: &AgentDescriptor,
+    options: &AgentLaunchOptions,
+) -> Result<(), AgentError> {
+    if descriptor.id.as_str() != "opencode" {
+        return validate(descriptor, options);
+    }
+    if let Some(model) = &options.model {
+        if !model
+            .split_once('/')
+            .is_some_and(|(provider, id)| !provider.is_empty() && !id.is_empty())
+            || !valid_model(model)
+        {
+            return Err(AgentError::InvalidLaunchOptions(
+                "OpenCode needs provider/model".into(),
+            ));
+        }
+    }
+    if let Some(effort) = options.effort.as_deref() {
+        if options.model.is_none() || !matches!(effort, "low" | "medium" | "high" | "xhigh" | "max")
+        {
+            return Err(AgentError::InvalidLaunchOptions(
+                "OpenCode needs a provider/model and a supported effort".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn valid_model(model: &str) -> bool {
+    !model.is_empty()
+        && model.len() <= 128
+        && !model.starts_with('-')
+        && model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
+}
+
+pub(crate) fn append_review(
+    descriptor: &AgentDescriptor,
+    options: &AgentLaunchOptions,
+    args: &mut Vec<String>,
+) -> Result<(), AgentError> {
+    if descriptor.id.as_str() != "opencode" {
+        return append(descriptor, options, args);
+    }
+    validate_review(descriptor, options)?;
+    if let Some(model) = &options.model {
+        remove_flag(args, &["--model", "-m"]);
+        let value = options
+            .effort
+            .as_ref()
+            .map_or_else(|| model.clone(), |effort| format!("{model}#{effort}"));
+        args.extend(["--model".into(), value]);
+    }
+    Ok(())
+}
+
 pub fn validate(
     descriptor: &AgentDescriptor,
     options: &AgentLaunchOptions,
@@ -11,13 +86,7 @@ pub fn validate(
         if descriptor.model.is_none() {
             return Err(invalid("provider does not support model selection"));
         }
-        if model.is_empty()
-            || model.len() > 128
-            || model.starts_with('-')
-            || !model
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
-        {
+        if !valid_model(model) {
             return Err(invalid(
                 "model must be 1–128 ASCII letters, digits or ._:/- and not start with -",
             ));
@@ -125,6 +194,23 @@ mod tests {
             .unwrap();
             assert_eq!(args, expected, "{id}");
         }
+    }
+
+    #[test]
+    fn a_review_uses_opencodes_model_variant_and_preserves_explicit_effort() {
+        let descriptor = builtins::builtin("opencode").unwrap();
+        let mut options = AgentLaunchOptions {
+            model: Some("vendor/model".into()),
+            effort: None,
+        };
+        review_defaults(&descriptor, &mut options, || unreachable!());
+        let mut args = vec!["--model=other/model".into()];
+        append_review(&descriptor, &options, &mut args).unwrap();
+        assert_eq!(args, ["--model", "vendor/model#medium"]);
+        options.effort = Some("high".into());
+        review_defaults(&descriptor, &mut options, || unreachable!());
+        append_review(&descriptor, &options, &mut args).unwrap();
+        assert_eq!(args, ["--model", "vendor/model#high"]);
     }
 
     #[test]

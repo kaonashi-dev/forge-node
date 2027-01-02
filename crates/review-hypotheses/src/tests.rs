@@ -106,6 +106,24 @@ fn a_stated_intent_puts_intent_gap_first_ahead_of_the_signals() {
 }
 
 #[test]
+fn a_removed_column_keeps_a_data_reviewer_even_when_the_router_prefers_another_risk() {
+    let files = [file(
+        "src/account.ts",
+        "-@Column()\n-tenantId: string;\n+lock();\n+lock();",
+    )];
+    let choices = select(3, &[], &files, true, &[], &[]);
+    assert_eq!(
+        names(&choices),
+        [
+            Hypothesis::IntentGap,
+            Hypothesis::Correctness,
+            Hypothesis::MigrationGap
+        ]
+    );
+    assert!(router::Request::new(&choices, &files, &[]).is_none());
+}
+
+#[test]
 fn explicit_hypotheses_override_the_size() {
     use Hypothesis as H;
     for states_intent in [false, true] {
@@ -596,7 +614,7 @@ fn signals_are_whole_identifier_words_and_paths_weigh_like_two_lines() {
         [H::Correctness, H::MigrationGap],
         "{chosen:?}"
     );
-    assert_eq!(chosen[1].reason, "diff: migrations ×1, alter ×1, column ×1");
+    assert_eq!(chosen[1].reason, MODEL_CHANGE);
     let once = [file("src/a.rs", "+let guard = state.lock();\n")];
     assert_eq!(
         names(&select(2, &[], &once, false, &[], &[])),
