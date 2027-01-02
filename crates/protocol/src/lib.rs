@@ -296,6 +296,7 @@ mod tests {
                 host: Some("github.com".to_string()),
                 repository: Some("forge/forge-node".to_string()),
                 status: PullRequestSourceStatus::Ready,
+                merged: vec![42],
             }],
             failures: vec![PullRequestFailure {
                 host: "github.example.com".to_string(),

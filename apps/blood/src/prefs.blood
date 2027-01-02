@@ -6,6 +6,7 @@ const ORDER_KEY: str = "ui.sidebar.workspace_order"
 const HUES_KEY: str = "ui.project_hues"
 /// A project's idle checkouts are listed when this and its id are in the folds.
 const IDLE_PREFIX: str = "idle:"
+const REVIEWS_PREFIX: str = "reviews:"
 const DEFAULT_HUE: u64 = 8
 pub const DIFF_SPLIT_KEY: str = "ui.diff.split"
 pub const DIFF_WRAP_KEY: str = "ui.diff.wrap"
@@ -21,6 +22,7 @@ pub struct Prefs {
     folded: Set<Id>
     /// Projects whose idle checkouts are listed.
     idle_open: Set<Id>
+    pub reviews_shut: Set<Id>
     hues: Map<Id, u64>
     /// The checkouts of each project someone put in order.
     order: Map<Id, Vec<Id>>
@@ -33,7 +35,7 @@ pub struct Prefs {
     pub closed: Vec<Id> = []
 }
 
-pub fn Prefs.new() -> Prefs { Prefs { folded: Set.new(), idle_open: Set.new(), hues: Map.new(), order: Map.new(), keys: Keymap.read("") } }
+pub fn Prefs.new() -> Prefs { Prefs { folded: Set.new(), idle_open: Set.new(), reviews_shut: Set.new(), hues: Map.new(), order: Map.new(), keys: Keymap.read("") } }
 
 pub fn App.write_pref(mut s: App, key: str, value: str) {
     s.store.keep_app_value(key, value)
@@ -47,6 +49,7 @@ pub fn App.read_prefs(mut s: App) {
     s.prefs = Prefs { keys: Keymap.read(s.store.app_value(KEYMAP_KEY)), ..Prefs.new() }
     let folds: Vec<str> = (try std.json.decode<Vec<str>>(s.store.app_value(FOLDS_KEY))).ok() ?? []
     for word in folds {
+        if word.starts_with(REVIEWS_PREFIX) { let _ = s.prefs.reviews_shut.insert(Id.parse(word[REVIEWS_PREFIX.len()..word.len()])); continue }
         let _ = if word.starts_with(IDLE_PREFIX) { s.prefs.idle_open.insert(Id.parse(word[IDLE_PREFIX.len()..word.len()])) } else { s.prefs.folded.insert(Id.parse(word)) }
     }
     if (try std.json.decode<std.Map<str, u64>>(s.store.app_value(HUES_KEY))).ok() is .Some(map) {
@@ -112,10 +115,13 @@ pub fn App.toggle_fold(mut s: App, id: Id) { flip(mut s.prefs.folded, id); s.wri
 
 pub fn App.toggle_idle(mut s: App, project: Id) { flip(mut s.prefs.idle_open, project); s.write_folds() }
 
+pub fn App.toggle_reviews(mut s: App, workspace: Id) { flip(mut s.prefs.reviews_shut, workspace); s.write_folds() }
+
 priv fn App.write_folds(mut s: App) {
     let words: Vec<str> = []
     s.prefs.folded.for_each { id => words.push(id.text()) }
     s.prefs.idle_open.for_each { id => words.push("$IDLE_PREFIX${id.text()}") }
+    s.prefs.reviews_shut.for_each { id => words.push("$REVIEWS_PREFIX${id.text()}") }
     words.sort()
     s.write_pref(FOLDS_KEY, std.json.encode(words))
 }
@@ -155,10 +161,11 @@ pub fn App.sort_checkouts(s: App, project: Id, mut rows: Vec<u64>) {
     for (_, _, ix) in move keyed { rows.push(ix) }
 }
 
-pub fn App.close_run(mut s: App, run: Id) {
-    if s.prefs.closed.contains(run) { return }
-    s.prefs.closed.push(run)
+pub fn App.close_runs(mut s: App, runs: Vec<Id>) {
+    let before = s.prefs.closed.len()
+    for run in runs { if !s.prefs.closed.contains(run) { s.prefs.closed.push(run) } }
     let n = s.prefs.closed.len()
+    if n == before { return }
     if n > CLOSED_REVIEWS_MOST { s.prefs.closed = s.prefs.closed.slice(n - CLOSED_REVIEWS_MOST, n) }
     s.write_pref(CLOSED_REVIEWS_KEY, std.json.encode([x.text() for x in s.prefs.closed]))
 }

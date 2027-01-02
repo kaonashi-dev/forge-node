@@ -37,6 +37,7 @@ pub enum ReviewAsk { List(Id), Config(Id), Report(Id), Diff(Id), Kb(Id), Checks(
 
 /// The reviews of every checkout, and the one on screen: always the active checkout's.
 pub struct Review {
+    pub sources: Vec<ReviewSource> = []
     /// Newest first, all checkouts together.
     pub runs: Vec<ReviewRun> = []
     pub reports: Vec<Report> = []
@@ -124,6 +125,7 @@ pub fn App.review_head(s: App) -> str { match s.active_workspace() { .Some(ix) =
 
 /// What is on screen after the runs, the checkout or the lane changed.
 priv fn App.review_settle(mut s: App) {
+    s.hide_merged()
     let here = s.workspace
     s.review.lanes.clear()
     for r in s.review.runs { if r.workspace == here && !s.review.lanes.contains(r.lane) { s.review.lanes.push(r.lane) } }
@@ -199,9 +201,13 @@ priv fn App.follow_reviewer(mut s: App) {
 /// Hidden from the project tree until the lane runs again. The run stays in the daemon: the lane's
 /// next review compares itself with it.
 pub fn App.close_review(mut s: App, run: Id) {
-    let .Some(ix) = s.review.run_ix(run) else { return }
-    if s.review.runs[ix].running() || s.review.newest(s.review.runs[ix].workspace, s.review.runs[ix].lane) != .Some(ix) { return }
-    s.close_run(run)
+    let ids: Vec<Id> = if s.projects.tree.selected_reviews.contains(run) { s.projects.tree.selected_reviews.clone() } else { [run] }
+    ids.retain { id =>
+        let .Some(ix) = s.review.run_ix(id) else { return false }
+        let r = s.review.runs[ix]
+        !r.running() && s.review.newest(r.workspace, r.lane) == .Some(ix)
+    }
+    s.close_runs(ids)
     s.read_tree()
 }
 
@@ -225,6 +231,7 @@ pub fn App.review_store_changed(mut s: App) {
     let kept = Set.new<Id>()
     for w in s.store.workspaces { let _ = kept.insert(w.id) }
     s.review.runs.retain { r => kept.contains(r.workspace) }
+    s.review.sources.retain { x => s.store.project_ix(x.project) is .Some(_) }
     if s.review.runs.len() != n { s.review_settle() }
     s.follow_reviewer()
 }
@@ -301,6 +308,7 @@ pub fn App.review_reply(mut s: App, move req: Req, d: msgpack.Doc, name: str, bo
             for r in move came { let _ = s.review.take_run(move r) }
             if !s.review.listed.contains(workspace) { s.review.listed.push(workspace) }
             s.review_changed()
+            if workspace == s.workspace && s.has_pull_reviews() { s.refresh_pulls(false) }
         }
         .Review { run } => {
             let r = decode_report(d, body, run)

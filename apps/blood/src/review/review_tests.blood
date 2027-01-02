@@ -633,6 +633,60 @@ test "Forge Review from a pull request's page opens its setup in a checkout of i
 
 priv fn rv_tree_reviews(s: App) -> Vec<u64> { [l.spot.id().lo for l in s.projects.tree.lines if l.spot is .Review(_)] }
 
+test "command clicks select without opening and close exactly the selected finished runs in one write" {
+    let x = rv_screen()?
+    x.take(.Reviews { workspace: RV_HERE, limit: 20 }, "Reviews", .List([rv_run(3, .Pull(96), "Completed", ""), rv_run(2, .Changes, "Running", "Diff"), rv_run(1, .Pull(90), "Failed", "")]))?
+    x.app.center = .Session
+    x.paint()
+    let .Some(rect) = x.scene.rect_of(tree_id()) else { assert false; return }
+    let rows: Vec<u64> = [3, 5, 3]
+    for i in rows {
+        let y = rect.y + (i.to_f32() + 0.5) * x.app.tree_pitch()
+        let .Review(id) = x.app.projects.tree.lines[i].spot else { assert false; return }
+        let .Send(msg) = x.app.review_row_input(id, ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, x: 100.0, y, rect, mods: ui.Mods { cmd: true }, time_ns: 0 }) else { assert false; return }
+        update(mut x.app, move msg, mut ui.Cmds.new<Msg>())
+    }
+    assert x.app.center == .Session
+    assert x.app.projects.tree.selected_reviews == [Id { hi: 9, lo: 1 }]
+    x.paint()
+    let header = tree_id().child("rows").child("reviews").index(RV_HERE.lo).child("row")
+    x.rv_press(header.child("all"))
+    assert x.app.projects.tree.selected_reviews.len() == 2
+    x.app.outbox.clear()
+    x.rv_press(header.child("close"))
+    assert rv_tree_reviews(x.app) == [2]
+    assert x.app.outbox.len() == 1
+    assert x.app.review.runs.len() == 3
+}
+
+test "folding Reviews keeps sibling sessions visible and survives a preferences reload" {
+    let x = rv_screen()?
+    x.take(.Reviews { workspace: RV_HERE, limit: 20 }, "Reviews", .List([rv_run(1, .Changes, "Completed", "")]))?
+    x.app.fold_line(.Reviews(RV_HERE))
+    x.app.read_prefs()
+    x.app.read_tree()
+    assert rv_tree_reviews(x.app).is_empty()
+    assert x.app.projects.tree.lines.any({ l => l.spot is .Session(_) })
+    x.app.fold_line(.Reviews(RV_HERE))
+    assert rv_tree_reviews(x.app) == [1]
+}
+
+test "only confirmed merges of the same project close finished reviews even if the listing arrives first" {
+    let x = rv_screen()?
+    let project = x.app.active_project()
+    let source = RvVal.Map([("project_id", .Ident(project)), ("host", .Text("github.com")), ("repository", .Text("Org/Repo")), ("merged", .List([.Num(96)]))])
+    x.hears("PullRequestsUpdated", .Map([("state", .Map([("project_id", .Ident(project)), ("sources", .List([move source]))]))]))?
+    x.take(.Reviews { workspace: RV_HERE, limit: 20 }, "Reviews", .List([rv_run(3, .Pull(96), "Completed", ""), rv_run(2, .Pull(90), "Failed", ""), rv_run(1, .Changes, "Completed", "")]))?
+    assert rv_tree_reviews(x.app) == [2, 1]
+    assert x.app.outbox.contains(Req.RefreshPulls { force: false, project })
+    for (repo, queued) in [("other/repo", ""), ("org/repo", "queued")] {
+        x.hears("PullRequestMerged", .Map([("host", .Text("github.com")), ("repository", .Text(repo.clone())), ("number", .Num(90)), ("queued", .Text(queued.clone()))]))?
+        assert rv_tree_reviews(x.app) == [2, 1]
+    }
+    x.hears("PullRequestMerged", .Map([("host", .Text("github.com")), ("repository", .Text("org/repo")), ("number", .Num(90))]))?
+    assert rv_tree_reviews(x.app) == [1]
+}
+
 test "a finished review closed in the tree stays hidden until its lane runs again" {
     let x = rv_screen()?
     x.take(.Reviews { workspace: RV_HERE, limit: 20 }, "Reviews", .List([rv_run(2, .Pull(96), "Completed", ""), rv_run(1, .Changes, "Running", "Diff")]))?
@@ -655,7 +709,7 @@ test "a finished review closed in the tree stays hidden until its lane runs agai
 
 test "only the newest closed ids are kept" {
     let s = App.new()
-    for i in 0..CLOSED_REVIEWS_MOST + 2 { s.close_run(Id { hi: 9, lo: i + 1 }) }
+    s.close_runs([Id { hi: 9, lo: i + 1 } for i in 0..CLOSED_REVIEWS_MOST + 2])
     assert s.prefs.closed.len() == CLOSED_REVIEWS_MOST && s.prefs.closed[0] == Id { hi: 9, lo: 3 }
 }
 

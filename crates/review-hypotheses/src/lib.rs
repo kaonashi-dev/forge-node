@@ -73,11 +73,11 @@ pub fn instruction(hypothesis: &Hypothesis) -> &'static str {
         Hypothesis::ErrorSwallow => "Look for errors that are caught or ignored without being logged, returned or turned into a visible failure, so a caller proceeds as if it succeeded.",
         Hypothesis::NPlusOneQuery => "Look for a query, request or subprocess issued once per item of a loop where one batched call would do.",
         Hypothesis::MissingValidation => "Look for external input (a request, a file, a subprocess's output, a wire message) used without checking its size, range or shape first.",
-        Hypothesis::DeadCode => "Look for code the change leaves unreachable or exported functions that nothing calls any more.",
+        Hypothesis::DeadCode => "Find unreachable branches, duplicated logic and unnecessary abstractions introduced by the change. Check dynamic entry points, exports, flags and tests before proposing removal. Name a simpler equivalent and the invariant it preserves. Keep optional simplifications in the summary, not as bugs.",
         Hypothesis::InconsistentPattern => "Compare the changed functions with the similar ones the graph lists, and report where the change diverges from how the project does the same thing elsewhere.",
         Hypothesis::CrossLayerMismatch => "Look for a value two layers must agree on (frontend and backend, protocol and handler, schema and code) that the change updates on one side only.",
         Hypothesis::MissingTest => "Look for a new branch or behaviour with no test that would fail if it broke.",
-        Hypothesis::MigrationGap => "Look for a schema or migration change the code reading or writing it does not follow, or the reverse.",
+        Hypothesis::MigrationGap => "Audit the data model against the organization's existing schema, adjacent entities, architecture rules and known consumers. Trace a new and an existing row through old and new readers and writers. Check ownership, tenant keys, cardinality, nullability, indexes, constraints, backfill, mixed-version rollout and rollback. Cite a concrete incompatible record or migration sequence. Mark unavailable cross-repository context as unverified rather than assuming compatibility.",
         Hypothesis::ConfigDrift => "Look for a configuration key added, renamed or removed in one place but not in the code, the defaults or the documentation that read it.",
         Hypothesis::UntrustedRepoInput => "Look for paths, symlinks, files and configuration the checked-out repository controls that the change uses as a write target, a policy or a command: a path joined without being canonicalized inside its root, a symlink followed out of the checkout, a repository file that decides what runs or what is allowed without a person approving it.",
         Hypothesis::MemoryDiskDrift => "Look for state that lives only in memory and is lost or wrong after a restart, an incremental result that differs from what a full rebuild would produce, and a cache that is not invalidated when its source changes. Compare what is written with what is read back.",
@@ -572,6 +572,14 @@ pub fn select(
             chosen.push(choice(hypothesis.clone(), HypothesisChoice::SPEC_RISK));
         }
     }
+    if chosen.len() < size
+        && !chosen
+            .iter()
+            .any(|c| c.hypothesis == Hypothesis::MigrationGap)
+        && changes_model(files)
+    {
+        chosen.push(choice(Hypothesis::MigrationGap, MODEL_CHANGE));
+    }
     for (hypothesis, _, reason) in scored {
         if chosen.len() >= size {
             break;
@@ -592,6 +600,53 @@ pub fn select(
         }
     }
     chosen
+}
+
+const MODEL_CHANGE: &str = "persisted data model changed";
+
+fn changes_model(files: &[DiffFile]) -> bool {
+    files.iter().any(|file| {
+        let path = file.path.to_ascii_lowercase();
+        if path.ends_with(".md") || path.ends_with(".txt") {
+            return false;
+        }
+        let model_path = path.ends_with(".prisma")
+            || path.ends_with("schema.sql")
+            || path
+                .split('/')
+                .any(|part| matches!(part, "migrations" | "migrate" | "entities"));
+        file.patch
+            .lines()
+            .filter(|line| matches!(line.as_bytes().first(), Some(b'+' | b'-')))
+            .take(MAX_SCORED_LINES)
+            .any(|line| {
+                let line = clip(&line[1..], MAX_SCORED_LINE_BYTES)
+                    .trim_start()
+                    .to_ascii_lowercase();
+                if line.is_empty()
+                    || ["--", "++", "//", "#", "/*", "*"]
+                        .iter()
+                        .any(|prefix| line.starts_with(prefix))
+                {
+                    return false;
+                }
+                model_path
+                    || [
+                        "create table ",
+                        "alter table ",
+                        "drop table ",
+                        "@entity(",
+                        "@column(",
+                        "@primarycolumn(",
+                        "@manytoone(",
+                        "@onetomany(",
+                    ]
+                    .iter()
+                    .any(|prefix| line.starts_with(prefix))
+                    || line.contains("mapped_column(")
+                    || line.contains("= models.") && line.contains("field(")
+            })
+    })
 }
 
 /// Highest score first; a tie goes to a repository specialist, in file order, then to [`ORDER`].

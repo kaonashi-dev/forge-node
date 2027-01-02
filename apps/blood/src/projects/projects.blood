@@ -4,6 +4,8 @@ namespace forge
 pub enum ProjectsMsg {
     /// A click on a row: opens a checkout or a session, folds anything else.
     Press(TreeSpot)
+    ToggleReview(Id)
+    SelectReviews(Id)
     Fold(TreeSpot)
     /// A key while the list has the keyboard, and how tall the list is.
     Key { key: TreeKey, tall: f32 }
@@ -61,6 +63,28 @@ pub fn App.projects_update(mut s: App, move msg: ProjectsMsg, mut c: ui.Cmds<Msg
             s.projects.tree.cursor = .Some(spot)
             s.projects.tree.keyed = false
             s.press(spot, mut c)
+        }
+        .ToggleReview(run) => {
+            let .Some(ix) = s.review.run_ix(run) else { return }
+            if s.review.runs[ix].running() { return }
+            let workspace = s.review.runs[ix].workspace
+            if s.projects.tree.selection_workspace != workspace { s.projects.tree.selected_reviews.clear() }
+            s.projects.tree.selection_workspace = workspace
+            if s.projects.tree.selected_reviews.contains(run) { s.projects.tree.selected_reviews.retain { id => id != run } }
+            else { s.projects.tree.selected_reviews.push(run) }
+            s.projects.tree.cursor = .Some(.Review(run))
+            s.projects.tree.keyed = false
+            c.focus(tree_id())
+        }
+        .SelectReviews(workspace) => {
+            let ids: Vec<Id> = []
+            for line in s.projects.tree.lines {
+                if line.spot is .Review(id) && s.review.runs[line.ix].workspace == workspace && !s.review.runs[line.ix].running() { ids.push(id) }
+            }
+            s.projects.tree.selected_reviews = move ids
+            s.projects.tree.selection_workspace = workspace
+            s.projects.tree.cursor = .Some(.Reviews(workspace))
+            c.focus(tree_id())
         }
         .Fold(spot) => { s.fold_line(spot); c.focus(tree_id()) }
         .Key { key, tall } => s.tree_key(key, tall, mut c)
@@ -128,11 +152,18 @@ priv fn App.back_to_diff(mut s: App, mut c: ui.Cmds<Msg>) {
 }
 
 priv fn App.press(mut s: App, spot: TreeSpot, mut c: ui.Cmds<Msg>) {
+    s.projects.tree.selected_reviews.clear()
     match spot {
-        .Group(_) | .Project(_) | .Idle(_) => { s.fold_line(spot); c.focus(tree_id()) }
+        .Group(_) | .Project(_) | .Idle(_) | .Reviews(_) => { s.fold_line(spot); c.focus(tree_id()) }
         // The row took the keyboard with the press; a session without a terminal gives it to the list.
         .Session(id) => { s.open_session(id); if !s.term.want_focus { c.focus(tree_id()) } }
-        .Review(run) => s.review_update(.OpenRun(run), mut c)
+        .Review(run) => {
+            if s.review.run_ix(run) is .Some(ix) && !s.review.runs[ix].running() {
+                s.projects.tree.selection_workspace = s.review.runs[ix].workspace
+                s.projects.tree.selected_reviews.push(run)
+            }
+            s.review_update(.OpenRun(run), mut c)
+        }
         .Actions(_) => ()
         .Checkout(id) => {
             s.open_workspace(id)

@@ -189,7 +189,11 @@ pub fn build_launch_with_config_dir(
         args.extend(style.args(session_id));
     }
     args.extend(req.extra_args.iter().cloned());
-    crate::launch_options::append(descriptor, &req.options, &mut args)?;
+    if req.structured_review.is_some() {
+        crate::launch_options::append_review(descriptor, &req.options, &mut args)?;
+    } else {
+        crate::launch_options::append(descriptor, &req.options, &mut args)?;
+    }
     if req.read_only && req.structured_review.is_none() {
         let style = descriptor
             .review

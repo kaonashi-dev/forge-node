@@ -163,6 +163,9 @@ pub struct PullRequestSource {
     pub repository: Option<String>,
     /// Outcome of resolving and refreshing this source.
     pub status: PullRequestSourceStatus,
+    /// Positive evidence only: absence from the open page is not a merge.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merged: Vec<u32>,
 }
 
 /// Refresh status for a project's pull-request source.

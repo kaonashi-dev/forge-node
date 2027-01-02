@@ -102,7 +102,7 @@ impl Daemon {
             } else {
                 None
             };
-        let options = if provider == config.review.provider {
+        let mut options = if provider == config.review.provider {
             domain::AgentLaunchOptions {
                 model: options.model.or_else(|| config.review.model.clone()),
                 effort: options.effort.or_else(|| config.review.effort.clone()),
@@ -123,10 +123,15 @@ impl Daemon {
                 "provider `{provider}` cannot run a structured review"
             ))
         })?;
-        agents::launch_options::validate(&descriptor, &options)
+        if profile_id.is_none() && (parallel || options.effort.is_some()) {
+            agents::launch_options::review_defaults(&descriptor, &mut options, || {
+                self.launch_environment()
+            });
+        }
+        agents::launch_options::validate_review(&descriptor, &options)
             .map_err(|error| ProtocolError::invalid_request(error.to_string()))?;
         if specialist_model.is_some() {
-            agents::launch_options::validate(
+            agents::launch_options::validate_review(
                 &descriptor,
                 &domain::AgentLaunchOptions {
                     model: specialist_model.clone(),
@@ -1238,6 +1243,9 @@ impl Daemon {
                 &mut coverage.notes,
             )
         } else {
+            if resolved.tier == Tier::Deep {
+                coverage.notes.push("Runtime not verified: enable [review] sandbox_checks and configure .forge/review/checks.toml for app smoke tests and regression tests.".into());
+            }
             Vec::new()
         };
         let scope = described
@@ -1835,6 +1843,9 @@ impl Daemon {
         run.head_oid = fetched.head;
         let base_ref = format!("{}/{}", origin.remote, base.as_deref().unwrap_or("HEAD"));
         let described = origin.described;
+        if described.is_none() {
+            run.coverage.notes.push(format!("PR #{number}: description unavailable in the listing; acceptance criteria from the PR could not be verified."));
+        }
         let merge = git_service::merge_base(path, &[fetched.base, run.head_oid.clone()])
             .ok_or_else(|| {
                 End::Failed(format!(

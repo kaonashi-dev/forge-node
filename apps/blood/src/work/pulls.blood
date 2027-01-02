@@ -83,6 +83,7 @@ pub fn App.draw_pulls_rail(s: App, mut v: ui.View<Msg>) {
         }
         let error = if f.error.len() > 0 { f.error } else if s.work.pull_failures.len() == 0 { s.store.pulls_error } else { "" }
         if error.len() > 0 { rail_text(mut v, "error", error, TEXT_XSMALL, t.warning.text) }
+        if !s.store.pulls_error.is_empty() && !s.work.pull_rows.is_empty() { rail_text(mut v, "cached", "Showing cached results. Refresh to retry.", TEXT_XSMALL, t.subtle) }
         if s.store.pulls_at == 0 {
             rail_text(mut v, "unread", if f.busy { "Reading pull requests…" } else { "Not read yet. Refresh to ask the forge." }, TEXT_SMALL, t.subtle)
         } else if s.work.pull_rows.len() == 0 {

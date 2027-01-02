@@ -505,6 +505,7 @@ pub fn App.on_reply(mut s: App, move req: Req, d: msgpack.Doc, name: str, body: 
             s.close_stale_menu()
             s.ask_store_changed()
             s.review_reconnected()
+            if s.rail == .Pulls { s.refresh_pulls(false) }
             return
         }
         "SessionCreated" | "ActionQueued" | "ActionAlreadyRunning" => {
@@ -603,7 +604,7 @@ pub fn App.on_event(mut s: App, d: msgpack.Doc, name: str, body: msgpack.Node) {
         if name == "ProjectSharesChanged" { s.shares_changed() }
         if name == "SpecRunUpdated" || name == "ProjectRemoved" { s.spec_store_changed() }
         if name == "PullRequestsUpdated" && d.get(body, "state") is .Some(state) {
-            s.work.pulls_fetch.finish()
+            if get_id(d, state, "project_id") == s.work.requested_project { s.work.pulls_fetch.finish() }
             s.work_pulls_arrived(d, state)
         }
         s.close_stale_menu()

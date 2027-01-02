@@ -292,12 +292,21 @@ fn handle(app: &App, role: Role, request: Value) -> Option<Value> {
                 ..app.clone()
             };
             let outcome = tool_app.execute(cli.command);
-            let value = tool_app
+            let mut value = tool_app
                 .capture
                 .as_ref()
                 .map(|capture| capture.borrow().clone())
                 .unwrap_or(Value::Null);
-            json!({ "content": [{ "type": "text", "text": value.to_string() }], "structuredContent": value, "isError": outcome.is_err() })
+            let markdown = if matches!(name, "review_start" | "review_show") {
+                value
+                    .get_mut("result")
+                    .and_then(Value::as_object_mut)
+                    .and_then(|result| result.remove("markdown"))
+            } else {
+                None
+            };
+            let text = markdown.unwrap_or_else(|| Value::String(value.to_string()));
+            json!({ "content": [{ "type": "text", "text": text }], "structuredContent": value, "isError": outcome.is_err() })
         }
         _ => return Some(error(id, -32601, "method not found")),
     };
